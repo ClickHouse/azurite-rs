@@ -133,9 +133,10 @@ impl RequestContext {
         self.header("content-type")
     }
 
-    /// Returns the Range header value parsed as (start, end).
+    /// Returns the requested range parsed as (start, end). `x-ms-range` takes
+    /// precedence over `Range` when both are present, as in Azure Storage.
     pub fn range(&self) -> Option<(u64, Option<u64>)> {
-        self.header("range").or_else(|| self.header("x-ms-range")).and_then(parse_range_header)
+        self.header("x-ms-range").or_else(|| self.header("range")).and_then(parse_range_header)
     }
 
     /// Returns the If-Match header value.

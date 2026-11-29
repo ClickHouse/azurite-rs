@@ -63,3 +63,19 @@ async fn any_range_on_an_empty_blob_is_416_stating_length_zero() {
     assert_eq!(r.status(), 200);
     assert!(r.bytes().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn x_ms_range_takes_precedence_over_range() {
+    let server = TestServer::start().await;
+    setup(&server, "range4").await;
+    let path = format!("/{}/range4/a.bin", server.account);
+    // A satisfiable Range with an unsatisfiable x-ms-range: x-ms-range wins.
+    let r = signed_request(&server, "GET", &path, &[], &[("Range", "bytes=0-3"), ("x-ms-range", "bytes=50-60")], vec![]).await;
+    assert_eq!(r.status(), 416);
+    assert_eq!(header(&r, "content-range").as_deref(), Some("bytes */20"));
+    // And a satisfiable x-ms-range with a different Range: x-ms-range's bytes.
+    let r = signed_request(&server, "GET", &path, &[], &[("Range", "bytes=0-3"), ("x-ms-range", "bytes=10-12")], vec![]).await;
+    assert_eq!(r.status(), 206);
+    assert_eq!(header(&r, "content-range").as_deref(), Some("bytes 10-12/20"));
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"abc");
+}
