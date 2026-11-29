@@ -72,7 +72,7 @@ impl AccountSasParameters {
         ctx: &RequestContext,
         config: &Config,
         resource_type: char,
-        required_permission: char,
+        required_permission: &str,
     ) -> StorageResult<()> {
         // Check if blob service is allowed
         if !self.signed_services.contains('b') {
@@ -87,7 +87,7 @@ impl AccountSasParameters {
         }
 
         // Check permission
-        if !self.signed_permissions.contains(required_permission) {
+        if !required_permission.chars().any(|p| self.signed_permissions.contains(p)) {
             return Err(StorageError::new(
                 ErrorCode::AuthorizationPermissionMismatch,
             ));
@@ -223,20 +223,6 @@ pub fn get_resource_type(ctx: &RequestContext) -> char {
 }
 
 /// Returns the required permission character for the request method.
-pub fn get_required_permission(ctx: &RequestContext) -> char {
-    match ctx.method.as_str() {
-        "GET" | "HEAD" => 'r', // read
-        "PUT" => {
-            if ctx.comp() == Some("block") || ctx.comp() == Some("appendblock") {
-                'a' // add (for staging blocks)
-            } else if ctx.blob.is_some() && ctx.query_params.is_empty() {
-                'c' // create
-            } else {
-                'w' // write
-            }
-        }
-        "DELETE" => 'd', // delete
-        "POST" => 'w',   // write
-        _ => 'r',
-    }
+pub fn get_required_permission(ctx: &RequestContext) -> &'static str {
+    super::blob_sas::required_permissions(ctx)
 }

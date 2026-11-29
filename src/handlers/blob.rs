@@ -8,16 +8,17 @@ use bytes::Bytes;
 use chrono::Utc;
 use std::sync::Arc;
 
-use crate::context::{format_http_date, format_iso8601, RequestContext};
+use crate::config::Config;
+use crate::context::{format_http_date, format_iso8601, RequestAuth, RequestContext};
 use crate::error::{ErrorCode, StorageError, StorageResult};
 use crate::models::{
     AccessTier, BlobModel, BlobType, CopyStatus, ExtentChunk, LeaseDuration, LeaseState,
     LeaseStatus,
 };
-use crate::storage::{ExtentStore, MetadataStore};
+use crate::storage::{ExtentStore, MetadataStore, WriteConditions};
 use crate::xml::{deserialize::parse_tags, serialize::serialize_tags};
 
-use super::{add_blob_headers, build_response, common_headers, put_blob_release_extents};
+use super::{acquire_extent_refs, add_blob_headers, build_response, common_headers, publish_blob_with_own_refs, put_blob_release_extents};
 
 /// GET /{container}/{blob} - Download blob.
 pub async fn download_blob(
@@ -43,15 +44,21 @@ pub async fn download_blob(
     let (data, status, content_range) = if let Some((start, end)) = ctx.range() {
         let end = end.unwrap_or(blob.properties.content_length.saturating_sub(1));
 
+        // A range that starts at or past the end (any range on an empty blob)
+        // is not satisfiable; the response states the blob's length.
         if start >= blob.properties.content_length {
-            return Err(StorageError::new(ErrorCode::InvalidRange));
+            return Err(StorageError::new(ErrorCode::InvalidRange).with_header(
+                "Content-Range",
+                format!("bytes */{}", blob.properties.content_length),
+            ));
         }
 
         let actual_end = end.min(blob.properties.content_length.saturating_sub(1));
         let length = actual_end - start + 1;
 
         // Read range from extents
-        let mut result = Vec::with_capacity(length as usize);
+        let stored: u64 = blob.extent_chunks.iter().map(|c| c.count).sum();
+        let mut result = Vec::with_capacity(length.min(stored) as usize);
         let mut bytes_read = 0u64;
         let mut current_pos = 0u64;
 
@@ -86,8 +93,11 @@ pub async fn download_blob(
         );
         (Bytes::from(result), StatusCode::PARTIAL_CONTENT, Some(range_str))
     } else {
-        // Read full blob
-        let mut result = Vec::with_capacity(blob.properties.content_length as usize);
+        // Read full blob. The buffer is sized by the data actually stored: a
+        // page blob's declared length can far exceed it (sparse pages) and
+        // even what a buffer can hold.
+        let stored: u64 = blob.extent_chunks.iter().map(|c| c.count).sum();
+        let mut result = Vec::with_capacity(stored.min(blob.properties.content_length) as usize);
         for chunk in &blob.extent_chunks {
             let data = extents.read(chunk).await?;
             result.extend_from_slice(&data);
@@ -665,6 +675,7 @@ pub async fn set_blob_tags(
 /// PUT /{container}/{blob} with x-ms-copy-source - Copy blob.
 pub async fn copy_blob(
     ctx: &RequestContext,
+    config: &Config,
     metadata: Arc<dyn MetadataStore>,
     extents: Arc<dyn ExtentStore>,
 ) -> StorageResult<Response<Body>> {
@@ -678,15 +689,44 @@ pub async fn copy_blob(
     // Parse source URL to extract account, container, blob
     let source_parts = parse_copy_source(copy_source)?;
 
-    // Get source blob
-    let source_blob = metadata
-        .get_blob(
-            &source_parts.account,
-            &source_parts.container,
-            &source_parts.blob,
-            &source_parts.snapshot,
-        )
-        .await?;
+    // Under a SAS, reading the source needs its own authorization: a SAS in
+    // the source URL granting read, or a source container whose public access
+    // allows reads. (The account key authorizes reading the account's own
+    // blobs.)
+    if matches!(ctx.auth, RequestAuth::Sas { .. }) {
+        authorize_copy_source(copy_source, &source_parts, config, &metadata).await?;
+    }
+
+    // Conditional headers apply to the destination blob. They are evaluated
+    // once, atomically, when the destination is stored - after the source's
+    // references are taken.
+    let conditions = WriteConditions::from_request(ctx)?;
+
+    // Read the source and take a reference on each of its extents before
+    // anything else, so a concurrent overwrite or delete of the source cannot
+    // free data this copy publishes. If the source changes between the lookup
+    // and the references, read it again.
+    let mut attempts = 0;
+    let source_blob = loop {
+        attempts += 1;
+        let source_blob = metadata
+            .get_blob(
+                &source_parts.account,
+                &source_parts.container,
+                &source_parts.blob,
+                &source_parts.snapshot,
+            )
+            .await?;
+        if acquire_extent_refs(&extents, &source_blob.extent_chunks).await.is_some() {
+            break source_blob;
+        }
+        if attempts >= 8 {
+            return Err(StorageError::with_message(
+                ErrorCode::InternalError,
+                "The copy source kept changing during the copy.",
+            ));
+        }
+    };
 
     // Create destination blob as a copy
     let copy_id = uuid::Uuid::new_v4().to_string();
@@ -706,17 +746,13 @@ pub async fn copy_blob(
     dest_blob.properties.content_disposition = source_blob.properties.content_disposition.clone();
     dest_blob.properties.cache_control = source_blob.properties.cache_control.clone();
 
-    // Copy extent references. The destination shares the same extent IDs as
-    // the source, so we add a refcount on each shared extent. Without this,
-    // deleting the destination would free data that the source still owns.
+    // The destination shares the source's extents, through the references
+    // taken above.
     dest_blob.extent_chunks = source_blob.extent_chunks.clone();
-    for chunk in &dest_blob.extent_chunks {
-        let _ = extents.add_ref(&chunk.id).await;
-    }
 
     // Set copy metadata
     dest_blob.properties.copy_id = Some(copy_id.clone());
-    dest_blob.properties.copy_source = Some(copy_source.to_string());
+    dest_blob.properties.copy_source = Some(copy_source_without_sas(copy_source));
     dest_blob.properties.copy_status = Some(CopyStatus::Success);
     dest_blob.properties.copy_progress = Some(format!(
         "{}/{}",
@@ -732,9 +768,9 @@ pub async fn copy_blob(
         request_metadata
     };
 
-    // Replace any existing destination, freeing its previous (now-orphaned)
-    // extents.
-    put_blob_release_extents(&metadata, &extents, dest_blob.clone()).await?;
+    // Replace any existing destination, releasing its references. If the
+    // conditions no longer hold, the references taken above are released.
+    publish_blob_with_own_refs(&metadata, &extents, dest_blob.clone(), &conditions).await?;
 
     let mut headers = common_headers();
     add_blob_headers(
@@ -815,6 +851,91 @@ fn check_conditional_headers(ctx: &RequestContext, blob: &BlobModel) -> StorageR
     Ok(())
 }
 
+/// The query parameters of a shared access signature (service, user
+/// delegation or account SAS), including its signature.
+const SAS_PARAMS: &[&str] = &[
+    "sv", "ss", "srt", "sp", "se", "st", "sip", "spr", "sig", "sr", "si", "sdd", "ses", "skoid", "sktid",
+    "skt", "ske", "sks", "skv", "saoid", "suoid", "scid", "rscc", "rscd", "rsce", "rscl", "rsct",
+];
+
+/// Splits a copy source into its path, as written (still percent-encoded),
+/// and its raw query.
+fn split_copy_source(copy_source: &str) -> (String, Option<String>) {
+    if copy_source.starts_with("http://") || copy_source.starts_with("https://") {
+        if let Ok(url) = url::Url::parse(copy_source) {
+            return (url.path().to_string(), url.query().map(str::to_string));
+        }
+    }
+    match copy_source.split_once('?') {
+        Some((path, query)) => (path.to_string(), Some(query.to_string())),
+        None => (copy_source.to_string(), None),
+    }
+}
+
+/// The copy source with any SAS removed from its query, as it is recorded
+/// on the destination (`x-ms-copy-source`): a SAS is a credential.
+fn copy_source_without_sas(copy_source: &str) -> String {
+    let Some((base, query)) = copy_source.split_once('?') else {
+        return copy_source.to_string();
+    };
+    // Keys are compared decoded, as the SAS check reads them (`%73ig` is `sig`).
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let raw = pair.split('=').next().unwrap_or("");
+            let key: String = url::form_urlencoded::parse(raw.as_bytes()).map(|(k, _)| k.into_owned()).next().unwrap_or_default();
+            !key.is_empty() && !SAS_PARAMS.contains(&key.to_ascii_lowercase().as_str())
+        })
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{}?{}", base, kept.join("&"))
+    }
+}
+
+/// Checks that the copy source may be read on its own authorization: a SAS
+/// carried in the source URL that grants read (`r`) on the source blob, or
+/// public read access on the source container. Fails with 403
+/// CannotVerifyCopySource otherwise.
+async fn authorize_copy_source(
+    copy_source: &str,
+    parts: &CopySourceParts,
+    config: &Config,
+    metadata: &Arc<dyn MetadataStore>,
+) -> StorageResult<()> {
+    let denied = || StorageError::new(ErrorCode::CannotVerifyCopySource);
+    let (path, raw_query) = split_copy_source(copy_source);
+    // Only the SAS parameters take part: the source is authorized as a read
+    // of the blob itself, whatever other selectors its URL carries.
+    let query: std::collections::HashMap<String, String> = raw_query
+        .map(|q| url::form_urlencoded::parse(q.as_bytes()).into_owned().filter(|(k, _)| SAS_PARAMS.contains(&k.as_str())).collect())
+        .unwrap_or_default();
+    // The path as written, still percent-encoded, is a valid URI path once it
+    // starts with '/' (a relative source may omit it).
+    let path = if path.starts_with('/') { path } else { format!("/{}", path) };
+    let uri: axum::http::Uri = path.parse().map_err(|_| denied())?;
+    let mut params = std::collections::HashMap::new();
+    params.insert("account".to_string(), parts.account.clone());
+    params.insert("container".to_string(), parts.container.clone());
+    params.insert("blob".to_string(), parts.blob.clone());
+    let source_ctx = RequestContext::new(axum::http::Method::GET, uri, axum::http::HeaderMap::new(), params, query)?;
+    match crate::auth::authenticate(&source_ctx, config) {
+        Ok(auth) if !auth.is_anonymous => match auth.auth {
+            RequestAuth::Sas { permissions } if permissions.contains('r') => Ok(()),
+            _ => Err(denied()),
+        },
+        Ok(_) => {
+            let container = metadata.get_container(&parts.account, &parts.container).await.map_err(|_| denied())?;
+            match container.properties.public_access {
+                crate::models::PublicAccessLevel::Blob | crate::models::PublicAccessLevel::Container => Ok(()),
+                crate::models::PublicAccessLevel::None => Err(denied()),
+            }
+        }
+        Err(_) => Err(denied()),
+    }
+}
+
 /// Parsed copy source URL components.
 struct CopySourceParts {
     account: String,
@@ -841,8 +962,10 @@ fn parse_copy_source(url: &str) -> StorageResult<CopySourceParts> {
         return Err(StorageError::new(ErrorCode::InvalidSourceBlobUrl));
     }
 
-    let account = parts[0].to_string();
-    let container = parts[1].to_string();
+    // The path segments are percent-encoded in the URL.
+    let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+    let account = decode(parts[0]);
+    let container = decode(parts[1]);
     let blob_and_query = parts[2];
 
     let (blob, snapshot) = if let Some(idx) = blob_and_query.find('?') {
@@ -854,9 +977,9 @@ fn parse_copy_source(url: &str) -> StorageResult<CopySourceParts> {
             .map(|s| s.strip_prefix("snapshot=").unwrap_or(""))
             .unwrap_or("")
             .to_string();
-        (blob.to_string(), snapshot)
+        (decode(blob), snapshot)
     } else {
-        (blob_and_query.to_string(), String::new())
+        (decode(blob_and_query), String::new())
     };
 
     Ok(CopySourceParts {

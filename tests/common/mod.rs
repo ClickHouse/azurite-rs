@@ -13,8 +13,20 @@ pub struct TestServer {
 }
 
 impl TestServer {
-    /// Creates and starts a test server on a random port.
+    /// Creates and starts a test server on a random port. It accepts
+    /// unauthenticated requests, which most tests send.
     pub async fn start() -> Self {
+        Self::start_with(true).await
+    }
+
+    /// Creates and starts a test server that rejects unauthenticated requests
+    /// to private containers, as Azure Storage does.
+    #[allow(dead_code)]
+    pub async fn start_strict() -> Self {
+        Self::start_with(false).await
+    }
+
+    async fn start_with(allow_anonymous: bool) -> Self {
         // Find an available port
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -23,6 +35,7 @@ impl TestServer {
         let config = Config {
             host: "127.0.0.1".to_string(),
             blob_port: port,
+            allow_anonymous,
             ..Config::default()
         };
 
@@ -116,4 +129,102 @@ pub fn create_auth_header(
     let signature = BASE64.encode(mac.finalize().into_bytes());
 
     format!("SharedKey {}:{}", account, signature)
+}
+
+/// Sends a request signed with the account's SharedKey. `path` is the URL path
+/// (`/{account}/{container}[/{blob}]`), `query` the query pairs (values are
+/// percent-encoded on the wire), `headers` any extra request headers.
+#[allow(dead_code)]
+pub async fn signed_request(
+    server: &TestServer,
+    method: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> reqwest::Response {
+    signed_request_with_key(server, &server.key, method, path, query, headers, body).await
+}
+
+/// As [`signed_request`], signed with `key` instead of the account's key.
+#[allow(dead_code)]
+pub async fn signed_request_with_key(
+    server: &TestServer,
+    key: &str,
+    method: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> reqwest::Response {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use hmac::{Hmac, Mac};
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    use sha2::Sha256;
+
+    let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_default()
+    };
+    let content_length = if body.is_empty() { String::new() } else { body.len().to_string() };
+
+    let mut ms: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(k, _)| k.to_ascii_lowercase().starts_with("x-ms-"))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+        .collect();
+    ms.push(("x-ms-date".into(), date.clone()));
+    ms.push(("x-ms-version".into(), "2021-10-04".into()));
+    ms.sort();
+
+    let mut q: Vec<(String, String)> = query.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.to_string())).collect();
+    q.sort();
+    let mut resource = format!("/{}{}", server.account, path);
+    for (k, v) in &q {
+        resource.push_str(&format!("\n{}:{}", k, v));
+    }
+
+    let string_to_sign = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n\n{}\n{}\n{}\n{}\n{}\n{}{}",
+        method,
+        header("content-encoding"),
+        header("content-language"),
+        content_length,
+        header("content-md5"),
+        header("content-type"),
+        header("if-modified-since"),
+        header("if-match"),
+        header("if-none-match"),
+        header("if-unmodified-since"),
+        header("range"),
+        ms.iter().map(|(k, v)| format!("{}:{}\n", k, v)).collect::<String>(),
+        resource
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(&BASE64.decode(key).unwrap()).unwrap();
+    mac.update(string_to_sign.as_bytes());
+    let signature = BASE64.encode(mac.finalize().into_bytes());
+
+    let qs = query
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, utf8_percent_encode(v, NON_ALPHANUMERIC)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = if qs.is_empty() {
+        format!("{}{}", server.base_url, path)
+    } else {
+        format!("{}{}?{}", server.base_url, path, qs)
+    };
+    let mut req = reqwest::Client::new()
+        .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url)
+        .header("x-ms-date", date)
+        .header("x-ms-version", "2021-10-04")
+        .header("Authorization", format!("SharedKey {}:{}", server.account, signature));
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    req.body(body).send().await.unwrap()
 }

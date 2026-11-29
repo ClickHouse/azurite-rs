@@ -283,7 +283,7 @@ pub async fn list_blobs(
         list_params.marker.as_deref(),
         maxresults,
         next_marker.as_deref(),
-        &ctx.account,
+        &ctx.service_endpoint(),
         container_name,
     );
 

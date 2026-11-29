@@ -35,6 +35,31 @@ pub struct RequestContext {
     pub client_request_id: Option<String>,
     /// Request timestamp.
     pub timestamp: DateTime<Utc>,
+    /// How the request was authorized; set once authentication succeeds.
+    pub auth: RequestAuth,
+}
+
+/// How a request was authorized.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RequestAuth {
+    /// No credentials (anonymous), or not yet authenticated.
+    #[default]
+    None,
+    /// The account's shared key.
+    SharedKey,
+    /// A shared access signature granting these permissions.
+    Sas { permissions: String },
+}
+
+impl RequestAuth {
+    /// Whether the request may overwrite an existing blob: always, except
+    /// under a SAS without the write (`w`) permission.
+    pub fn may_overwrite(&self) -> bool {
+        match self {
+            RequestAuth::Sas { permissions } => permissions.contains('w'),
+            _ => true,
+        }
+    }
 }
 
 impl RequestContext {
@@ -79,12 +104,20 @@ impl RequestContext {
             api_version,
             client_request_id,
             timestamp,
+            auth: RequestAuth::None,
         })
     }
 
     /// Returns the value of a query parameter.
     pub fn query_param(&self, name: &str) -> Option<&str> {
         self.query_params.get(name).map(|s| s.as_str())
+    }
+
+    /// The service endpoint of the account as the client addressed it:
+    /// `http://{Host}/{account}/`.
+    pub fn service_endpoint(&self) -> String {
+        let host = self.header("host").unwrap_or("127.0.0.1");
+        format!("http://{}/{}/", host, self.account)
     }
 
     /// Returns the value of a header.
@@ -126,9 +159,16 @@ impl RequestContext {
         self.header("content-type")
     }
 
-    /// Returns the Range header value parsed as (start, end).
+    /// Returns the requested range parsed as (start, end). `x-ms-range` takes
+    /// precedence over `Range` when both are present, as in Azure Storage. A
+    /// range that does not parse, or whose end precedes its start, is ignored
+    /// (the request is served as if it carried none), as HTTP specifies for
+    /// an invalid byte range and as Azurite answers.
     pub fn range(&self) -> Option<(u64, Option<u64>)> {
-        self.header("range").or_else(|| self.header("x-ms-range")).and_then(parse_range_header)
+        self.header("x-ms-range")
+            .or_else(|| self.header("range"))
+            .and_then(parse_range_header)
+            .filter(|(start, end)| end.map_or(true, |end| end >= *start))
     }
 
     /// Returns the If-Match header value.
