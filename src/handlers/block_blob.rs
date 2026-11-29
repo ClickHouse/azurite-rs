@@ -15,7 +15,7 @@ use crate::models::{BlobModel, BlobType, BlockModel, BlockState, ExtentChunk};
 use crate::storage::{ExtentStore, MetadataStore, WriteConditions};
 use crate::xml::{deserialize::BlockListRequest, serialize::serialize_block_list};
 
-use super::{add_blob_headers, blob::check_blob_lease, build_response, common_headers, put_blob_release_extents_if};
+use super::{acquire_extent_refs, add_blob_headers, blob::check_blob_lease, build_response, common_headers, publish_blob_with_own_refs, put_blob_release_extents_if};
 
 /// PUT /{container}/{blob} - Upload block blob (single PUT).
 pub async fn upload_block_blob(
@@ -261,42 +261,28 @@ pub async fn commit_block_list(
         .map_err(|_| StorageError::new(ErrorCode::InvalidXmlDocument))?;
     let block_list = BlockListRequest::parse(xml)?;
 
-    // Get staged blocks
-    let staged_blocks = metadata
-        .get_staged_blocks(&ctx.account, container, blob_name)
-        .await?;
-
-    // Get committed blocks from existing blob (if any)
-    let committed_chunks: Vec<(String, ExtentChunk, u64)> = existing_blob
-        .as_ref()
-        .map(|blob| {
-            // This is simplified - in reality we'd need to track block IDs with committed blocks
-            Vec::new()
-        })
-        .unwrap_or_default();
-
-    // Build final extent chunks list
-    let mut extent_chunks = Vec::new();
-    let mut total_size = 0u64;
-
-    for block_id in block_list
-        .latest
-        .iter()
-        .chain(block_list.uncommitted.iter())
-        .chain(block_list.committed.iter())
-    {
-        // Look for block in staged blocks
-        if let Some(staged) = staged_blocks.iter().find(|b| &b.block_id == block_id) {
-            extent_chunks.push(staged.extent_chunk.clone());
-            total_size += staged.size;
-        } else {
-            // Block not found
+    // Select the staged blocks and take a reference on each of their
+    // extents, so a concurrent Put Block that replaces (and releases) one of
+    // them cannot free data this commit publishes. If a block is replaced
+    // between the lookup and the reference, look the blocks up again.
+    let mut attempts = 0;
+    let (extent_chunks, total_size) = loop {
+        attempts += 1;
+        let staged_blocks = metadata
+            .get_staged_blocks(&ctx.account, container, blob_name)
+            .await?;
+        let (chunks, size) = select_blocks(&block_list, &staged_blocks)?;
+        if acquire_extent_refs(&extents, &chunks).await.is_some() {
+            break (chunks, size);
+        }
+        if attempts >= 8 {
             return Err(StorageError::with_message(
-                ErrorCode::InvalidBlockList,
-                format!("Block {} not found", block_id),
+                ErrorCode::InternalError,
+                "The staged blocks kept changing during the commit.",
             ));
         }
-    }
+    };
+
 
     // Create or update blob
     let mut blob = existing_blob.unwrap_or_else(|| {
@@ -346,25 +332,18 @@ pub async fn commit_block_list(
         blob.metadata = request_metadata;
     }
 
-    // Save blob, freeing any extents previously held by an earlier version.
-    // If the conditions no longer hold, the staged blocks stay staged.
-    put_blob_release_extents_if(&metadata, &extents, blob.clone(), &conditions).await?;
+    // Save the blob with the references taken above, releasing those of the
+    // blob it replaces. If the conditions no longer hold, the references are
+    // released and the blocks stay staged.
+    publish_blob_with_own_refs(&metadata, &extents, blob.clone(), &conditions).await?;
 
-    // Clear staged blocks. Free extents for any staged block that was NOT
-    // pulled into the committed blob (uncommitted stages would otherwise
-    // leak forever).
-    let committed_extent_ids: std::collections::HashSet<&str> = blob
-        .extent_chunks
-        .iter()
-        .map(|c| c.id.as_str())
-        .collect();
+    // Clear the staged blocks and release their references; the committed
+    // blob holds its own.
     let dropped_blocks = metadata
         .delete_staged_blocks(&ctx.account, container, blob_name)
         .await?;
     for block in dropped_blocks {
-        if !committed_extent_ids.contains(block.extent_chunk.id.as_str()) {
-            let _ = extents.delete(&block.extent_chunk.id).await;
-        }
+        let _ = extents.delete(&block.extent_chunk.id).await;
     }
 
     let mut headers = common_headers();
@@ -379,6 +358,33 @@ pub async fn commit_block_list(
     );
 
     Ok(build_response(StatusCode::CREATED, headers, Body::empty()))
+}
+
+/// The extents of the blocks a block list names, in order, and their total
+/// size; fails with InvalidBlockList when a block is not staged.
+fn select_blocks(block_list: &BlockListRequest, staged_blocks: &[BlockModel]) -> StorageResult<(Vec<ExtentChunk>, u64)> {
+    let mut chunks = Vec::new();
+    let mut total_size = 0u64;
+    for block_id in block_list
+        .latest
+        .iter()
+        .chain(block_list.uncommitted.iter())
+        .chain(block_list.committed.iter())
+    {
+        match staged_blocks.iter().find(|b| &b.block_id == block_id) {
+            Some(staged) => {
+                chunks.push(staged.extent_chunk.clone());
+                total_size += staged.size;
+            }
+            None => {
+                return Err(StorageError::with_message(
+                    ErrorCode::InvalidBlockList,
+                    format!("Block {} not found", block_id),
+                ))
+            }
+        }
+    }
+    Ok((chunks, total_size))
 }
 
 /// GET /{container}/{blob}?comp=blocklist - Get block list.
