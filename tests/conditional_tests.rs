@@ -118,3 +118,68 @@ async fn concurrent_put_if_absent_creates_the_blob_exactly_once() {
     assert_eq!(conflicts, 31);
     assert_eq!(get_body(&server, "cond4", "commit.json").await, created[0].as_bytes());
 }
+
+async fn copy(server: &TestServer, container: &str, source: &str, dest: &str, headers: &[(&str, &str)]) -> reqwest::Response {
+    let source_url = format!("{}/{}/{}/{}", server.base_url, server.account, container, source);
+    let mut h = vec![("x-ms-copy-source", source_url.as_str())];
+    h.extend_from_slice(headers);
+    signed_request(server, "PUT", &format!("/{}/{}/{}", server.account, container, dest), &[], &h, vec![]).await
+}
+
+#[tokio::test]
+async fn copy_blob_if_none_match_star_on_an_existing_destination_is_409() {
+    let server = TestServer::start().await;
+    create_container(&server, "cond5").await;
+    assert_eq!(put(&server, "cond5", "src", &[], b"source").await.status(), 201);
+    assert_eq!(put(&server, "cond5", "dst", &[], b"destination").await.status(), 201);
+
+    let r = copy(&server, "cond5", "src", "dst", &[("If-None-Match", "*")]).await;
+    assert_eq!(r.status(), 409);
+    assert_eq!(error_code(&r), "BlobAlreadyExists");
+    assert_eq!(get_body(&server, "cond5", "dst").await, b"destination");
+
+    let r = copy(&server, "cond5", "src", "new", &[("If-None-Match", "*")]).await;
+    assert_eq!(r.status(), 202);
+    assert_eq!(get_body(&server, "cond5", "new").await, b"source");
+
+    let r = copy(&server, "cond5", "src", "dst", &[("If-Match", "\"0xWRONG\"")]).await;
+    assert_eq!(r.status(), 412);
+    assert_eq!(error_code(&r), "ConditionNotMet");
+}
+
+#[tokio::test]
+async fn concurrent_copy_if_absent_creates_the_destination_exactly_once() {
+    let server = std::sync::Arc::new(TestServer::start().await);
+    create_container(&server, "cond6").await;
+    assert_eq!(put(&server, "cond6", "src", &[], b"source").await.status(), 201);
+
+    let mut tasks = Vec::new();
+    for _ in 0..32 {
+        let server = server.clone();
+        tasks.push(tokio::spawn(async move {
+            copy(&server, "cond6", "src", "dst", &[("If-None-Match", "*")]).await.status().as_u16()
+        }));
+    }
+    let mut statuses = Vec::new();
+    for t in tasks {
+        statuses.push(t.await.unwrap());
+    }
+    assert_eq!(statuses.iter().filter(|s| **s == 202).count(), 1, "{:?}", statuses);
+    assert_eq!(statuses.iter().filter(|s| **s == 409).count(), 31, "{:?}", statuses);
+}
+
+#[tokio::test]
+async fn copy_blob_decodes_a_percent_encoded_source_name() {
+    let server = TestServer::start().await;
+    create_container(&server, "cond7").await;
+    let name = "dir/a b+c%d.bin";
+    let encoded = "dir/a%20b%2Bc%25d.bin";
+    let r = signed_request(&server, "PUT", &format!("/{}/cond7/{}", server.account, encoded), &[], &[("x-ms-blob-type", "BlockBlob")], b"named".to_vec()).await;
+    assert_eq!(r.status(), 201);
+    let listed = signed_request(&server, "GET", &format!("/{}/cond7", server.account), &[("restype", "container"), ("comp", "list")], &[], vec![]).await;
+    assert!(listed.text().await.unwrap().contains(&format!("<Name>{}</Name>", name)), "the blob is stored under its decoded name");
+
+    let r = copy(&server, "cond7", encoded, "copied.bin", &[]).await;
+    assert_eq!(r.status(), 202);
+    assert_eq!(get_body(&server, "cond7", "copied.bin").await, b"named");
+}

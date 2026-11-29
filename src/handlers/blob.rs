@@ -14,10 +14,10 @@ use crate::models::{
     AccessTier, BlobModel, BlobType, CopyStatus, ExtentChunk, LeaseDuration, LeaseState,
     LeaseStatus,
 };
-use crate::storage::{ExtentStore, MetadataStore};
+use crate::storage::{ExtentStore, MetadataStore, WriteConditions};
 use crate::xml::{deserialize::parse_tags, serialize::serialize_tags};
 
-use super::{add_blob_headers, build_response, common_headers, put_blob_release_extents};
+use super::{add_blob_headers, build_response, common_headers, put_blob_release_extents, put_blob_release_extents_if};
 
 /// GET /{container}/{blob} - Download blob.
 pub async fn download_blob(
@@ -678,6 +678,12 @@ pub async fn copy_blob(
     // Parse source URL to extract account, container, blob
     let source_parts = parse_copy_source(copy_source)?;
 
+    // Conditional headers apply to the destination blob. They are checked
+    // again, atomically, when the destination is stored.
+    let conditions = WriteConditions::from_request(ctx);
+    let existing_dest = metadata.get_blob(&ctx.account, container, blob_name, "").await.ok();
+    conditions.check(existing_dest.as_ref())?;
+
     // Get source blob
     let source_blob = metadata
         .get_blob(
@@ -733,8 +739,14 @@ pub async fn copy_blob(
     };
 
     // Replace any existing destination, freeing its previous (now-orphaned)
-    // extents.
-    put_blob_release_extents(&metadata, &extents, dest_blob.clone()).await?;
+    // extents. If the conditions no longer hold, drop the references taken
+    // above.
+    if let Err(e) = put_blob_release_extents_if(&metadata, &extents, dest_blob.clone(), &conditions).await {
+        for chunk in &dest_blob.extent_chunks {
+            let _ = extents.delete(&chunk.id).await;
+        }
+        return Err(e);
+    }
 
     let mut headers = common_headers();
     add_blob_headers(
@@ -841,8 +853,10 @@ fn parse_copy_source(url: &str) -> StorageResult<CopySourceParts> {
         return Err(StorageError::new(ErrorCode::InvalidSourceBlobUrl));
     }
 
-    let account = parts[0].to_string();
-    let container = parts[1].to_string();
+    // The path segments are percent-encoded in the URL.
+    let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+    let account = decode(parts[0]);
+    let container = decode(parts[1]);
     let blob_and_query = parts[2];
 
     let (blob, snapshot) = if let Some(idx) = blob_and_query.find('?') {
@@ -854,9 +868,9 @@ fn parse_copy_source(url: &str) -> StorageResult<CopySourceParts> {
             .map(|s| s.strip_prefix("snapshot=").unwrap_or(""))
             .unwrap_or("")
             .to_string();
-        (blob.to_string(), snapshot)
+        (decode(blob), snapshot)
     } else {
-        (blob_and_query.to_string(), String::new())
+        (decode(blob_and_query), String::new())
     };
 
     Ok(CopySourceParts {
