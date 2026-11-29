@@ -40,7 +40,7 @@ pub async fn upload_block_blob(
 
     // Check if blob exists and validate lease and conditional headers. The
     // conditions are checked again, atomically, when the blob is stored.
-    let conditions = WriteConditions::from_request(ctx);
+    let conditions = WriteConditions::from_request(ctx)?;
     let existing_blob = metadata.get_blob(&ctx.account, container, blob_name, "").await.ok();
     if let Some(ref existing_blob) = existing_blob {
         check_blob_lease(existing_blob, ctx.lease_id())?;
@@ -253,7 +253,7 @@ pub async fn commit_block_list(
     if let Some(ref blob) = existing_blob {
         check_blob_lease(blob, ctx.lease_id())?;
     }
-    let conditions = WriteConditions::from_request(ctx);
+    let conditions = WriteConditions::from_request(ctx)?;
     conditions.check(existing_blob.as_ref())?;
 
     // Parse block list from request body

@@ -685,7 +685,7 @@ pub async fn copy_blob(
 
     // Conditional headers apply to the destination blob. They are checked
     // again, atomically, when the destination is stored.
-    let conditions = WriteConditions::from_request(ctx);
+    let conditions = WriteConditions::from_request(ctx)?;
     let existing_dest = metadata.get_blob(&ctx.account, container, blob_name, "").await.ok();
     conditions.check(existing_dest.as_ref())?;
 
