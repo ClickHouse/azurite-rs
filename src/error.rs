@@ -272,7 +272,6 @@ impl ErrorCode {
             | ErrorCode::InvalidMd5
             | ErrorCode::InvalidMetadata
             | ErrorCode::InvalidQueryParameterValue
-            | ErrorCode::InvalidRange
             | ErrorCode::InvalidResourceName
             | ErrorCode::InvalidUri
             | ErrorCode::InvalidXmlDocument
@@ -421,6 +420,8 @@ pub struct StorageError {
     pub code: ErrorCode,
     pub message: String,
     pub request_id: Option<String>,
+    /// Extra response headers (e.g. `Content-Range` on 416 InvalidRange).
+    pub headers: Vec<(&'static str, String)>,
 }
 
 impl StorageError {
@@ -430,6 +431,7 @@ impl StorageError {
             message: code.default_message().to_string(),
             code,
             request_id: None,
+            headers: Vec::new(),
         }
     }
 
@@ -439,7 +441,14 @@ impl StorageError {
             code,
             message: message.into(),
             request_id: None,
+            headers: Vec::new(),
         }
+    }
+
+    /// Adds a response header to this error.
+    pub fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
     }
 
     /// Sets the request ID for this error.
@@ -480,7 +489,11 @@ Time:{}</Message>
         );
 
         // Build the response
-        let mut response = Response::builder()
+        let mut builder = Response::builder();
+        for (name, value) in &self.headers {
+            builder = builder.header(*name, value.as_str());
+        }
+        let mut response = builder
             .status(status)
             .header("Content-Type", "application/xml")
             .header("x-ms-request-id", &request_id)

@@ -43,8 +43,13 @@ pub async fn download_blob(
     let (data, status, content_range) = if let Some((start, end)) = ctx.range() {
         let end = end.unwrap_or(blob.properties.content_length.saturating_sub(1));
 
+        // A range that starts at or past the end (any range on an empty blob)
+        // is not satisfiable; the response states the blob's length.
         if start >= blob.properties.content_length {
-            return Err(StorageError::new(ErrorCode::InvalidRange));
+            return Err(StorageError::new(ErrorCode::InvalidRange).with_header(
+                "Content-Range",
+                format!("bytes */{}", blob.properties.content_length),
+            ));
         }
 
         let actual_end = end.min(blob.properties.content_length.saturating_sub(1));
