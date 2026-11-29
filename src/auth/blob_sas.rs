@@ -92,7 +92,7 @@ impl BlobSasParameters {
         &self,
         ctx: &RequestContext,
         config: &Config,
-        required_permission: char,
+        required_permission: &str,
     ) -> StorageResult<()> {
         // Check resource type matches request
         match self.signed_resource.as_str() {
@@ -115,7 +115,7 @@ impl BlobSasParameters {
         }
 
         // Check permission
-        if !self.signed_permissions.contains(required_permission) {
+        if !required_permission.chars().any(|p| self.signed_permissions.contains(p)) {
             return Err(StorageError::new(
                 ErrorCode::AuthorizationPermissionMismatch,
             ));
@@ -284,23 +284,33 @@ fn compute_signature(string_to_sign: &str, account_key: &str) -> StorageResult<S
     Ok(BASE64.encode(result.into_bytes()))
 }
 
-/// Returns the required permission character for the blob operation.
-pub fn get_blob_required_permission(ctx: &RequestContext) -> char {
+/// Returns the SAS permissions that authorize the blob operation.
+pub fn get_blob_required_permission(ctx: &RequestContext) -> &'static str {
+    required_permissions(ctx)
+}
+
+/// The SAS permissions that each authorize a request; holding any one of
+/// them is enough (Azure Storage's per-operation permission table).
+pub fn required_permissions(ctx: &RequestContext) -> &'static str {
     match ctx.method.as_str() {
-        "GET" | "HEAD" => 'r', // read
-        "PUT" => {
-            if ctx.comp() == Some("block") || ctx.comp() == Some("appendblock") {
-                'a' // add
-            } else if ctx.comp() == Some("blocklist") {
-                'w' // write
-            } else if ctx.copy_source().is_some() {
-                'w' // write (copy)
+        "GET" | "HEAD" => {
+            if ctx.comp() == Some("list") {
+                "l" // list
             } else {
-                'c' // create
+                "r" // read
             }
         }
-        "DELETE" => 'd', // delete
-        "POST" => 'w',   // write
-        _ => 'r',
+        "PUT" => match ctx.comp() {
+            // Put Block, Put Block List: write
+            Some("block") | Some("blocklist") => "w",
+            // Append Block: add or write
+            Some("appendblock") => "aw",
+            // Put Blob and Copy Blob: create or write
+            None => "cw",
+            _ => "w",
+        },
+        "DELETE" => "d", // delete
+        "POST" => "w",   // write
+        _ => "r",
     }
 }
