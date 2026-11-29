@@ -12,10 +12,10 @@ use std::sync::Arc;
 use crate::context::{format_http_date, RequestContext};
 use crate::error::{ErrorCode, StorageError, StorageResult};
 use crate::models::{BlobModel, BlobType, BlockModel, BlockState, ExtentChunk};
-use crate::storage::{ExtentStore, MetadataStore};
+use crate::storage::{ExtentStore, MetadataStore, WriteConditions};
 use crate::xml::{deserialize::BlockListRequest, serialize::serialize_block_list};
 
-use super::{add_blob_headers, blob::check_blob_lease, build_response, common_headers, put_blob_release_extents};
+use super::{add_blob_headers, blob::check_blob_lease, build_response, common_headers, put_blob_release_extents_if};
 
 /// PUT /{container}/{blob} - Upload block blob (single PUT).
 pub async fn upload_block_blob(
@@ -38,10 +38,14 @@ pub async fn upload_block_blob(
         return Err(StorageError::new(ErrorCode::ContainerNotFound));
     }
 
-    // Check if blob exists and validate lease
-    if let Ok(existing_blob) = metadata.get_blob(&ctx.account, container, blob_name, "").await {
-        check_blob_lease(&existing_blob, ctx.lease_id())?;
+    // Check if blob exists and validate lease and conditional headers. The
+    // conditions are checked again, atomically, when the blob is stored.
+    let conditions = WriteConditions::from_request(ctx);
+    let existing_blob = metadata.get_blob(&ctx.account, container, blob_name, "").await.ok();
+    if let Some(ref existing_blob) = existing_blob {
+        check_blob_lease(existing_blob, ctx.lease_id())?;
     }
+    conditions.check(existing_blob.as_ref())?;
 
     // Validate Content-MD5 if provided
     if let Some(expected_md5) = ctx.content_md5() {
@@ -104,7 +108,13 @@ pub async fn upload_block_blob(
     }
 
     // Create or replace blob, freeing any extents the previous blob owned.
-    put_blob_release_extents(&metadata, &extents, blob.clone()).await?;
+    // If the conditions no longer hold, free the data just written.
+    if let Err(e) = put_blob_release_extents_if(&metadata, &extents, blob.clone(), &conditions).await {
+        for chunk in &blob.extent_chunks {
+            let _ = extents.delete(&chunk.id).await;
+        }
+        return Err(e);
+    }
 
     // Clear any staged blocks for this blob and free their extents — none
     // of them are referenced by a single-PUT block blob.
@@ -243,6 +253,8 @@ pub async fn commit_block_list(
     if let Some(ref blob) = existing_blob {
         check_blob_lease(blob, ctx.lease_id())?;
     }
+    let conditions = WriteConditions::from_request(ctx);
+    conditions.check(existing_blob.as_ref())?;
 
     // Parse block list from request body
     let xml = std::str::from_utf8(&body)
@@ -335,7 +347,8 @@ pub async fn commit_block_list(
     }
 
     // Save blob, freeing any extents previously held by an earlier version.
-    put_blob_release_extents(&metadata, &extents, blob.clone()).await?;
+    // If the conditions no longer hold, the staged blocks stay staged.
+    put_blob_release_extents_if(&metadata, &extents, blob.clone(), &conditions).await?;
 
     // Clear staged blocks. Free extents for any staged block that was NOT
     // pulled into the committed blob (uncommitted stages would otherwise

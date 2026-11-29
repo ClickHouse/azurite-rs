@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::context::format_http_date;
 use crate::error::StorageResult;
 use crate::models::BlobModel;
-use crate::storage::{ExtentStore, MetadataStore};
+use crate::storage::{ExtentStore, MetadataStore, WriteConditions};
 
 /// Creates common response headers for Azure Blob Storage API responses.
 pub fn common_headers() -> HeaderMap {
@@ -62,12 +62,25 @@ pub async fn put_blob_release_extents(
     extents: &Arc<dyn ExtentStore>,
     blob: BlobModel,
 ) -> StorageResult<()> {
+    put_blob_release_extents_if(metadata, extents, blob, &WriteConditions::default()).await
+}
+
+/// Like `put_blob_release_extents`, but only when `conditions` hold for the
+/// blob being replaced (checked atomically with the insert). On failure
+/// nothing is stored and no extent is released; the caller still owns the
+/// extents of `blob`.
+pub async fn put_blob_release_extents_if(
+    metadata: &Arc<dyn MetadataStore>,
+    extents: &Arc<dyn ExtentStore>,
+    blob: BlobModel,
+    conditions: &WriteConditions,
+) -> StorageResult<()> {
     let new_extent_ids: HashSet<String> = blob
         .extent_chunks
         .iter()
         .map(|c| c.id.clone())
         .collect();
-    let old = metadata.put_blob(blob).await?;
+    let old = metadata.put_blob_if(blob, conditions).await?;
     if let Some(old) = old {
         for chunk in &old.extent_chunks {
             if !new_extent_ids.contains(&chunk.id) {
