@@ -874,10 +874,12 @@ fn copy_source_without_sas(copy_source: &str) -> String {
     let Some((base, query)) = copy_source.split_once('?') else {
         return copy_source.to_string();
     };
+    // Keys are compared decoded, as the SAS check reads them (`%73ig` is `sig`).
     let kept: Vec<&str> = query
         .split('&')
         .filter(|pair| {
-            let key = pair.split('=').next().unwrap_or("");
+            let raw = pair.split('=').next().unwrap_or("");
+            let key: String = url::form_urlencoded::parse(raw.as_bytes()).map(|(k, _)| k.into_owned()).next().unwrap_or_default();
             !key.is_empty() && !SAS_PARAMS.contains(&key.to_ascii_lowercase().as_str())
         })
         .collect();

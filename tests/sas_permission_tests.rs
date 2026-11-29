@@ -182,3 +182,18 @@ async fn the_recorded_copy_source_carries_no_sas() {
     assert_eq!(recorded, format!("{}/{}/srcc/src", server.base_url, server.account), "the SAS is stripped");
     assert!(!recorded.contains("sig="));
 }
+
+#[tokio::test]
+async fn the_recorded_copy_source_carries_no_sas_even_with_encoded_parameter_names() {
+    let server = TestServer::start_strict().await;
+    copy_setup(&server).await;
+    // `%73ig` is `sig`, `%73v` is `sv`, as the SAS check decodes them.
+    let src = format!("{}/{}/srcc/src?%73v=2021-08-06&%73ig=SECRETSIGNATURE&snapshot=x", server.base_url, server.account);
+    let dest = format!("/{}/dstc/encoded-keys", server.account);
+    let r = signed_request(&server, "PUT", &dest, &[], &[("x-ms-copy-source", src.as_str())], vec![]).await;
+    assert_eq!(r.status(), 202);
+    let r = signed_request(&server, "HEAD", &dest, &[], &[], vec![]).await;
+    let recorded = r.headers().get("x-ms-copy-source").unwrap().to_str().unwrap().to_string();
+    assert!(!recorded.contains("SECRETSIGNATURE") && !recorded.contains("%73"), "{}", recorded);
+    assert!(recorded.ends_with("?snapshot=x"), "other parameters are kept: {}", recorded);
+}
