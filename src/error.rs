@@ -305,12 +305,11 @@ impl ErrorCode {
             | ErrorCode::EmptyMetadataKey => StatusCode::BAD_REQUEST,
 
             // 401 Unauthorized
-            ErrorCode::AuthenticationFailed | ErrorCode::InvalidAuthenticationInfo => {
-                StatusCode::UNAUTHORIZED
-            }
+            ErrorCode::InvalidAuthenticationInfo => StatusCode::UNAUTHORIZED,
 
             // 403 Forbidden
-            ErrorCode::AccountIsDisabled
+            ErrorCode::AuthenticationFailed
+            | ErrorCode::AccountIsDisabled
             | ErrorCode::AuthorizationFailure
             | ErrorCode::AuthorizationPermissionMismatch
             | ErrorCode::AuthorizationProtocolMismatch

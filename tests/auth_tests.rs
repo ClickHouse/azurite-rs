@@ -79,3 +79,14 @@ async fn anonymous_reads_follow_the_container_public_access_level() {
     assert_eq!(anonymous(&server, "GET", &format!("/{}/pubcontainer?restype=container&comp=list", a), vec![]).await.status(), 200);
     assert_eq!(anonymous(&server, "PUT", &format!("/{}/pubcontainer/b.bin", a), b"x".to_vec()).await.status(), 403);
 }
+
+#[tokio::test]
+async fn a_wrong_shared_key_signature_is_403_authentication_failed() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    let server = TestServer::start_strict().await;
+    setup(&server, "wrongkey", None).await;
+    let wrong = BASE64.encode(b"not the account key, but long enough");
+    let r = common::signed_request_with_key(&server, &wrong, "GET", &format!("/{}/wrongkey/a.bin", server.account), &[], &[], vec![]).await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(error_code(&r), "AuthenticationFailed");
+}
