@@ -197,3 +197,21 @@ async fn the_recorded_copy_source_carries_no_sas_even_with_encoded_parameter_nam
     assert!(!recorded.contains("SECRETSIGNATURE") && !recorded.contains("%73"), "{}", recorded);
     assert!(recorded.ends_with("?snapshot=x"), "other parameters are kept: {}", recorded);
 }
+
+#[tokio::test]
+async fn a_sas_copy_reads_a_relative_source_path_with_or_without_its_leading_slash() {
+    let server = TestServer::start_strict().await;
+    copy_setup(&server).await;
+    let dest_sas = container_sas(&server, "dstc", "cw");
+    let sas = container_sas(&server, "srcc", "r");
+    for (i, src) in [
+        format!("/{}/srcc/dir/a%20b.bin?{}", server.account, sas),
+        format!("{}/srcc/dir/a%20b.bin?{}", server.account, sas),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dest = format!("/{}/dstc/relative-{}", server.account, i);
+        assert_eq!(with_sas(&server, "PUT", &dest, "", &dest_sas, &[("x-ms-copy-source", src.as_str())], b"").await, 202, "{}", src);
+    }
+}

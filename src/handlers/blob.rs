@@ -907,7 +907,9 @@ async fn authorize_copy_source(
     let query: std::collections::HashMap<String, String> = raw_query
         .map(|q| url::form_urlencoded::parse(q.as_bytes()).into_owned().filter(|(k, _)| SAS_PARAMS.contains(&k.as_str())).collect())
         .unwrap_or_default();
-    // The path as written, still percent-encoded, is a valid URI path.
+    // The path as written, still percent-encoded, is a valid URI path once it
+    // starts with '/' (a relative source may omit it).
+    let path = if path.starts_with('/') { path } else { format!("/{}", path) };
     let uri: axum::http::Uri = path.parse().map_err(|_| denied())?;
     let mut params = std::collections::HashMap::new();
     params.insert("account".to_string(), parts.account.clone());
