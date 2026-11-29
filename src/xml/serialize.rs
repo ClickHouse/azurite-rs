@@ -25,13 +25,13 @@ pub fn serialize_container_list(
     marker: Option<&str>,
     maxresults: u32,
     next_marker: Option<&str>,
-    account: &str,
+    service_endpoint: &str,
 ) -> String {
     let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?>"#);
     xml.push_str("<EnumerationResults");
     xml.push_str(&format!(
-        r#" ServiceEndpoint="http://127.0.0.1:10000/{}/""#,
-        xml_escape(account)
+        r#" ServiceEndpoint="{}""#,
+        xml_escape(service_endpoint)
     ));
     xml.push('>');
 
@@ -49,8 +49,12 @@ pub fn serialize_container_list(
     }
     xml.push_str("</Containers>");
 
-    if let Some(nm) = next_marker {
-        xml.push_str(&format!("<NextMarker>{}</NextMarker>", xml_escape(nm)));
+    // An empty NextMarker marks the last page.
+    match next_marker {
+        Some(nm) if !nm.is_empty() => {
+            xml.push_str(&format!("<NextMarker>{}</NextMarker>", xml_escape(nm)))
+        }
+        _ => xml.push_str("<NextMarker/>"),
     }
 
     xml.push_str("</EnumerationResults>");
@@ -120,14 +124,14 @@ pub fn serialize_blob_list(
     marker: Option<&str>,
     maxresults: u32,
     next_marker: Option<&str>,
-    account: &str,
+    service_endpoint: &str,
     container: &str,
 ) -> String {
     let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?>"#);
     xml.push_str("<EnumerationResults");
     xml.push_str(&format!(
-        r#" ServiceEndpoint="http://127.0.0.1:10000/{}/""#,
-        xml_escape(account)
+        r#" ServiceEndpoint="{}""#,
+        xml_escape(service_endpoint)
     ));
     xml.push_str(&format!(
         r#" ContainerName="{}""#,
@@ -158,8 +162,12 @@ pub fn serialize_blob_list(
     }
     xml.push_str("</Blobs>");
 
-    if let Some(nm) = next_marker {
-        xml.push_str(&format!("<NextMarker>{}</NextMarker>", xml_escape(nm)));
+    // An empty NextMarker marks the last page.
+    match next_marker {
+        Some(nm) if !nm.is_empty() => {
+            xml.push_str(&format!("<NextMarker>{}</NextMarker>", xml_escape(nm)))
+        }
+        _ => xml.push_str("<NextMarker/>"),
     }
 
     xml.push_str("</EnumerationResults>");
@@ -187,9 +195,10 @@ fn serialize_blob(blob: &BlobModel) -> String {
         "<Last-Modified>{}</Last-Modified>",
         format_http_date(&blob.properties.last_modified)
     ));
+    // List Blobs reports the ETag without the quotes of the ETag header.
     xml.push_str(&format!(
         "<Etag>{}</Etag>",
-        xml_escape(&blob.properties.etag)
+        xml_escape(blob.properties.etag.trim_matches('"'))
     ));
     xml.push_str(&format!(
         "<Content-Length>{}</Content-Length>",

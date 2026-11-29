@@ -87,6 +87,13 @@ impl RequestContext {
         self.query_params.get(name).map(|s| s.as_str())
     }
 
+    /// The service endpoint of the account as the client addressed it:
+    /// `http://{Host}/{account}/`.
+    pub fn service_endpoint(&self) -> String {
+        let host = self.header("host").unwrap_or("127.0.0.1");
+        format!("http://{}/{}/", host, self.account)
+    }
+
     /// Returns the value of a header.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
