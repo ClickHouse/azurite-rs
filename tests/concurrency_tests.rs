@@ -4,8 +4,12 @@
 mod common;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use async_trait::async_trait;
+use azurite_rs::models::ExtentChunk;
+use azurite_rs::{BlobServerBuilder, Config, ExtentStore, MemoryExtentStore, StorageResult};
+use bytes::Bytes;
 use common::{signed_request, TestServer};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 async fn create_container(server: &TestServer, name: &str) {
     let r = signed_request(server, "PUT", &format!("/{}/{}", server.account, name), &[("restype", "container")], &[], vec![]).await;
@@ -57,3 +61,71 @@ async fn a_conditional_commit_publishes_data_that_stays_readable_while_its_block
     }
 }
 
+type Hook = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+
+/// An extent store that runs a hook, once, at the start of the first
+/// `add_ref`: the moment a copy has read its source and is about to take
+/// references on the source's data.
+struct HookedExtents {
+    inner: MemoryExtentStore,
+    before_add_ref: Mutex<Option<Hook>>,
+}
+
+#[async_trait]
+impl ExtentStore for HookedExtents {
+    async fn write(&self, data: Bytes) -> StorageResult<ExtentChunk> {
+        self.inner.write(data).await
+    }
+    async fn read(&self, chunk: &ExtentChunk) -> StorageResult<Bytes> {
+        self.inner.read(chunk).await
+    }
+    async fn read_range(&self, chunk: &ExtentChunk, offset: u64, count: u64) -> StorageResult<Bytes> {
+        self.inner.read_range(chunk, offset, count).await
+    }
+    async fn delete(&self, extent_id: &str) -> StorageResult<()> {
+        self.inner.delete(extent_id).await
+    }
+    async fn add_ref(&self, extent_id: &str) -> StorageResult<()> {
+        let hook = self.before_add_ref.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+        self.inner.add_ref(extent_id).await
+    }
+    async fn total_size(&self) -> u64 {
+        self.inner.total_size().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_whose_source_is_overwritten_after_it_is_read_publishes_readable_data() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let extents = Arc::new(HookedExtents { inner: MemoryExtentStore::new(), before_add_ref: Mutex::new(None) });
+    let config = Config { host: "127.0.0.1".to_string(), blob_port: port, ..Config::default() };
+    let server = BlobServerBuilder::new().config(config).extents(extents.clone() as Arc<dyn ExtentStore>).build();
+    tokio::spawn(async move { server.run().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let s = Arc::new(TestServer {
+        base_url: format!("http://127.0.0.1:{}", port),
+        account: azurite_rs::DEFAULT_ACCOUNT.to_string(),
+        key: azurite_rs::DEFAULT_ACCOUNT_KEY.to_string(),
+    });
+    create_container(&s, "race3").await;
+    let source = format!("/{}/race3/source", s.account);
+    assert_eq!(put(&s, &source, vec![1u8; 4096]).await.status(), 201);
+
+    // Overwrite the source - releasing the data the copy has just read - at
+    // the moment the copy is about to take its references.
+    let (hs, hsource) = (s.clone(), source.clone());
+    *extents.before_add_ref.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            assert_eq!(put(&hs, &hsource, vec![2u8; 4096]).await.status(), 201);
+        })
+    }));
+    let dest = format!("/{}/race3/dest", s.account);
+    let source_url = format!("{}{}", s.base_url, source);
+    let copy = signed_request(&s, "PUT", &dest, &[], &[("x-ms-copy-source", source_url.as_str()), ("If-None-Match", "*")], vec![]).await;
+    assert_eq!(copy.status(), 202);
+    assert!(extents.before_add_ref.lock().unwrap().is_none(), "the source was overwritten during the copy");
+    assert_readable(&s, &dest, &[vec![1u8; 4096], vec![2u8; 4096]], "the copy").await;
+}

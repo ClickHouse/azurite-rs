@@ -17,7 +17,7 @@ use crate::models::{
 use crate::storage::{ExtentStore, MetadataStore, WriteConditions};
 use crate::xml::{deserialize::parse_tags, serialize::serialize_tags};
 
-use super::{add_blob_headers, build_response, common_headers, put_blob_release_extents, put_blob_release_extents_if};
+use super::{acquire_extent_refs, add_blob_headers, build_response, common_headers, publish_blob_with_own_refs, put_blob_release_extents};
 
 /// GET /{container}/{blob} - Download blob.
 pub async fn download_blob(
@@ -689,15 +689,31 @@ pub async fn copy_blob(
     let existing_dest = metadata.get_blob(&ctx.account, container, blob_name, "").await.ok();
     conditions.check(existing_dest.as_ref())?;
 
-    // Get source blob
-    let source_blob = metadata
-        .get_blob(
-            &source_parts.account,
-            &source_parts.container,
-            &source_parts.blob,
-            &source_parts.snapshot,
-        )
-        .await?;
+    // Read the source and take a reference on each of its extents before
+    // anything else, so a concurrent overwrite or delete of the source cannot
+    // free data this copy publishes. If the source changes between the lookup
+    // and the references, read it again.
+    let mut attempts = 0;
+    let source_blob = loop {
+        attempts += 1;
+        let source_blob = metadata
+            .get_blob(
+                &source_parts.account,
+                &source_parts.container,
+                &source_parts.blob,
+                &source_parts.snapshot,
+            )
+            .await?;
+        if acquire_extent_refs(&extents, &source_blob.extent_chunks).await.is_some() {
+            break source_blob;
+        }
+        if attempts >= 8 {
+            return Err(StorageError::with_message(
+                ErrorCode::InternalError,
+                "The copy source kept changing during the copy.",
+            ));
+        }
+    };
 
     // Create destination blob as a copy
     let copy_id = uuid::Uuid::new_v4().to_string();
@@ -717,13 +733,9 @@ pub async fn copy_blob(
     dest_blob.properties.content_disposition = source_blob.properties.content_disposition.clone();
     dest_blob.properties.cache_control = source_blob.properties.cache_control.clone();
 
-    // Copy extent references. The destination shares the same extent IDs as
-    // the source, so we add a refcount on each shared extent. Without this,
-    // deleting the destination would free data that the source still owns.
+    // The destination shares the source's extents, through the references
+    // taken above.
     dest_blob.extent_chunks = source_blob.extent_chunks.clone();
-    for chunk in &dest_blob.extent_chunks {
-        let _ = extents.add_ref(&chunk.id).await;
-    }
 
     // Set copy metadata
     dest_blob.properties.copy_id = Some(copy_id.clone());
@@ -743,15 +755,9 @@ pub async fn copy_blob(
         request_metadata
     };
 
-    // Replace any existing destination, freeing its previous (now-orphaned)
-    // extents. If the conditions no longer hold, drop the references taken
-    // above.
-    if let Err(e) = put_blob_release_extents_if(&metadata, &extents, dest_blob.clone(), &conditions).await {
-        for chunk in &dest_blob.extent_chunks {
-            let _ = extents.delete(&chunk.id).await;
-        }
-        return Err(e);
-    }
+    // Replace any existing destination, releasing its references. If the
+    // conditions no longer hold, the references taken above are released.
+    publish_blob_with_own_refs(&metadata, &extents, dest_blob.clone(), &conditions).await?;
 
     let mut headers = common_headers();
     add_blob_headers(
