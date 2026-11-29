@@ -71,6 +71,12 @@ pub fn authenticate(ctx: &RequestContext, config: &Config) -> StorageResult<Auth
         });
     }
 
+    // A SAS that lacks a required field (e.g. `se` or `sig`) is not a valid
+    // SAS; it is rejected rather than treated as an anonymous request.
+    if ["sig", "sv", "se", "sp", "sr", "ss"].iter().any(|k| ctx.query_params.contains_key(*k)) {
+        return Err(StorageError::new(ErrorCode::AuthorizationFailure));
+    }
+
     tracing::debug!("AUTH: No SAS token found in query params, checking anonymous access");
 
     // Check if account exists (for anonymous access)

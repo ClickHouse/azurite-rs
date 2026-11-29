@@ -42,6 +42,11 @@ pub struct Args {
     #[arg(long)]
     pub skip_api_version_check: bool,
 
+    /// Accept unauthenticated requests to private containers (Azure Storage
+    /// rejects them with 403 AuthorizationFailure).
+    #[arg(long)]
+    pub allow_anonymous: bool,
+
     /// Disable production style URL (use path-style only).
     #[arg(long)]
     pub disable_production_style_url: bool,
@@ -83,6 +88,7 @@ impl Default for Args {
             location: None,
             loose: false,
             skip_api_version_check: false,
+            allow_anonymous: false,
             disable_production_style_url: false,
             debug: false,
             silent: false,
@@ -108,6 +114,8 @@ pub struct Config {
     pub loose: bool,
     /// Skip API version check.
     pub skip_api_version_check: bool,
+    /// Accept unauthenticated requests to private containers.
+    pub allow_anonymous: bool,
     /// In-memory mode (no persistence).
     pub in_memory: bool,
     /// Enable debug logging.
@@ -131,6 +139,7 @@ impl Default for Config {
             location: None,
             loose: false,
             skip_api_version_check: false,
+            allow_anonymous: false,
             in_memory: true,
             debug: false,
             accounts: vec![AccountConfig {
@@ -150,6 +159,7 @@ impl From<Args> for Config {
             location: args.location,
             loose: args.loose,
             skip_api_version_check: args.skip_api_version_check,
+            allow_anonymous: args.allow_anonymous,
             in_memory,
             debug: args.debug,
             accounts: vec![AccountConfig {

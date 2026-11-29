@@ -13,8 +13,20 @@ pub struct TestServer {
 }
 
 impl TestServer {
-    /// Creates and starts a test server on a random port.
+    /// Creates and starts a test server on a random port. It accepts
+    /// unauthenticated requests, which most tests send.
     pub async fn start() -> Self {
+        Self::start_with(true).await
+    }
+
+    /// Creates and starts a test server that rejects unauthenticated requests
+    /// to private containers, as Azure Storage does.
+    #[allow(dead_code)]
+    pub async fn start_strict() -> Self {
+        Self::start_with(false).await
+    }
+
+    async fn start_with(allow_anonymous: bool) -> Self {
         // Find an available port
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -23,6 +35,7 @@ impl TestServer {
         let config = Config {
             host: "127.0.0.1".to_string(),
             blob_port: port,
+            allow_anonymous,
             ..Config::default()
         };
 
