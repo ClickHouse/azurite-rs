@@ -847,9 +847,31 @@ fn check_conditional_headers(ctx: &RequestContext, blob: &BlobModel) -> StorageR
     Ok(())
 }
 
+/// The query parameters of a shared access signature (service, user
+/// delegation or account SAS), including its signature.
+const SAS_PARAMS: &[&str] = &[
+    "sv", "ss", "srt", "sp", "se", "st", "sip", "spr", "sig", "sr", "si", "sdd", "ses", "skoid", "sktid",
+    "skt", "ske", "sks", "skv", "saoid", "suoid", "scid", "rscc", "rscd", "rsce", "rscl", "rsct",
+];
+
+/// Splits a copy source into its path, as written (still percent-encoded),
+/// and its raw query.
+fn split_copy_source(copy_source: &str) -> (String, Option<String>) {
+    if copy_source.starts_with("http://") || copy_source.starts_with("https://") {
+        if let Ok(url) = url::Url::parse(copy_source) {
+            return (url.path().to_string(), url.query().map(str::to_string));
+        }
+    }
+    match copy_source.split_once('?') {
+        Some((path, query)) => (path.to_string(), Some(query.to_string())),
+        None => (copy_source.to_string(), None),
+    }
+}
+
 /// Checks that the copy source may be read on its own authorization: a SAS
-/// carried in the source URL that grants read, or public read access on the
-/// source container. Fails with 403 CannotVerifyCopySource otherwise.
+/// carried in the source URL that grants read (`r`) on the source blob, or
+/// public read access on the source container. Fails with 403
+/// CannotVerifyCopySource otherwise.
 async fn authorize_copy_source(
     copy_source: &str,
     parts: &CopySourceParts,
@@ -857,11 +879,13 @@ async fn authorize_copy_source(
     metadata: &Arc<dyn MetadataStore>,
 ) -> StorageResult<()> {
     let denied = || StorageError::new(ErrorCode::CannotVerifyCopySource);
-    let query: std::collections::HashMap<String, String> = copy_source
-        .split_once('?')
-        .map(|(_, q)| url::form_urlencoded::parse(q.as_bytes()).into_owned().collect())
+    let (path, raw_query) = split_copy_source(copy_source);
+    // Only the SAS parameters take part: the source is authorized as a read
+    // of the blob itself, whatever other selectors its URL carries.
+    let query: std::collections::HashMap<String, String> = raw_query
+        .map(|q| url::form_urlencoded::parse(q.as_bytes()).into_owned().filter(|(k, _)| SAS_PARAMS.contains(&k.as_str())).collect())
         .unwrap_or_default();
-    let path = format!("/{}/{}/{}", parts.account, parts.container, parts.blob);
+    // The path as written, still percent-encoded, is a valid URI path.
     let uri: axum::http::Uri = path.parse().map_err(|_| denied())?;
     let mut params = std::collections::HashMap::new();
     params.insert("account".to_string(), parts.account.clone());
@@ -869,7 +893,10 @@ async fn authorize_copy_source(
     params.insert("blob".to_string(), parts.blob.clone());
     let source_ctx = RequestContext::new(axum::http::Method::GET, uri, axum::http::HeaderMap::new(), params, query)?;
     match crate::auth::authenticate(&source_ctx, config) {
-        Ok(auth) if !auth.is_anonymous => Ok(()),
+        Ok(auth) if !auth.is_anonymous => match auth.auth {
+            RequestAuth::Sas { permissions } if permissions.contains('r') => Ok(()),
+            _ => Err(denied()),
+        },
         Ok(_) => {
             let container = metadata.get_container(&parts.account, &parts.container).await.map_err(|_| denied())?;
             match container.properties.public_access {

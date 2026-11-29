@@ -130,3 +130,40 @@ async fn a_copy_under_a_sas_must_be_allowed_to_read_its_source() {
     let r = signed_request(&server, "PUT", &dest("five"), &[], &[("x-ms-copy-source", private.as_str())], vec![]).await;
     assert_eq!(r.status(), 202);
 }
+
+async fn copy_setup(server: &TestServer) {
+    for name in ["srcc", "dstc"] {
+        let r = signed_request(server, "PUT", &format!("/{}/{}", server.account, name), &[("restype", "container")], &[], vec![]).await;
+        assert_eq!(r.status(), 201);
+    }
+    for name in ["src", "dir/a%20b.bin"] {
+        let r = signed_request(server, "PUT", &format!("/{}/srcc/{}", server.account, name), &[], &[("x-ms-blob-type", "BlockBlob")], b"secret".to_vec()).await;
+        assert_eq!(r.status(), 201);
+    }
+}
+
+#[tokio::test]
+async fn a_copy_source_sas_must_grant_read_whatever_its_url_selects() {
+    let server = TestServer::start_strict().await;
+    copy_setup(&server).await;
+    let dest_sas = container_sas(&server, "dstc", "cw");
+    let dest = format!("/{}/dstc/out", server.account);
+    // A list-only SAS on a source URL that also selects a container listing.
+    let src = format!("{}/{}/srcc/src?restype=container&comp=list&{}", server.base_url, server.account, container_sas(&server, "srcc", "l"));
+    assert_eq!(with_sas(&server, "PUT", &dest, "", &dest_sas, &[("x-ms-copy-source", src.as_str())], b"").await, 403);
+    // A read SAS on the same URL shape: copied.
+    let src = format!("{}/{}/srcc/src?restype=container&comp=list&{}", server.base_url, server.account, container_sas(&server, "srcc", "r"));
+    assert_eq!(with_sas(&server, "PUT", &dest, "", &dest_sas, &[("x-ms-copy-source", src.as_str())], b"").await, 202);
+}
+
+#[tokio::test]
+async fn a_sas_copy_reads_a_source_whose_name_is_percent_encoded() {
+    let server = TestServer::start_strict().await;
+    copy_setup(&server).await;
+    let dest_sas = container_sas(&server, "dstc", "cw");
+    let src = format!("{}/{}/srcc/dir/a%20b.bin?{}", server.base_url, server.account, container_sas(&server, "srcc", "r"));
+    let dest = format!("/{}/dstc/spaced", server.account);
+    assert_eq!(with_sas(&server, "PUT", &dest, "", &dest_sas, &[("x-ms-copy-source", src.as_str())], b"").await, 202);
+    let r = signed_request(&server, "GET", &dest, &[], &[], vec![]).await;
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"secret");
+}
