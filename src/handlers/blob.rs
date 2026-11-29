@@ -57,7 +57,8 @@ pub async fn download_blob(
         let length = actual_end - start + 1;
 
         // Read range from extents
-        let mut result = Vec::with_capacity(length as usize);
+        let stored: u64 = blob.extent_chunks.iter().map(|c| c.count).sum();
+        let mut result = Vec::with_capacity(length.min(stored) as usize);
         let mut bytes_read = 0u64;
         let mut current_pos = 0u64;
 
@@ -92,8 +93,11 @@ pub async fn download_blob(
         );
         (Bytes::from(result), StatusCode::PARTIAL_CONTENT, Some(range_str))
     } else {
-        // Read full blob
-        let mut result = Vec::with_capacity(blob.properties.content_length as usize);
+        // Read full blob. The buffer is sized by the data actually stored: a
+        // page blob's declared length can far exceed it (sparse pages) and
+        // even what a buffer can hold.
+        let stored: u64 = blob.extent_chunks.iter().map(|c| c.count).sum();
+        let mut result = Vec::with_capacity(stored.min(blob.properties.content_length) as usize);
         for chunk in &blob.extent_chunks {
             let data = extents.read(chunk).await?;
             result.extend_from_slice(&data);

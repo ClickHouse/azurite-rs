@@ -113,3 +113,19 @@ async fn reversed_ranges_are_ignored_and_never_crash_the_server() {
     let r = signed_request(&server, "GET", &path, &[], &[], vec![]).await;
     assert_eq!(r.status(), 200);
 }
+
+#[tokio::test]
+async fn reading_a_sparse_page_blob_of_any_declared_length_never_crashes_the_server() {
+    let server = TestServer::start().await;
+    setup(&server, "range6").await;
+    // 2^63 bytes declared, no page written: nothing is stored.
+    let page = format!("/{}/range6/huge.bin", server.account);
+    let r = signed_request(&server, "PUT", &page, &[], &[("x-ms-blob-type", "PageBlob"), ("x-ms-blob-content-length", "9223372036854775808")], vec![]).await;
+    assert_eq!(r.status(), 201);
+    for headers in [vec![], vec![("x-ms-range", "bytes=5-2")], vec![("x-ms-range", "bytes=0-")], vec![("Range", "bytes=0-1023")]] {
+        let r = signed_request(&server, "GET", &page, &[], &headers, vec![]).await;
+        assert!(r.status().is_success(), "{:?}: {}", headers, r.status());
+    }
+    let r = signed_request(&server, "GET", &format!("/{}/range6/a.bin", server.account), &[], &[], vec![]).await;
+    assert_eq!(r.status(), 200, "the server is still serving");
+}
