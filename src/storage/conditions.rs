@@ -14,6 +14,10 @@ pub struct WriteConditions {
     pub if_none_match: Option<String>,
     pub if_modified_since: Option<DateTime<Utc>>,
     pub if_unmodified_since: Option<DateTime<Utc>>,
+    /// The request may only create the blob, not overwrite it (a SAS
+    /// without the write permission): an existing blob fails with 403
+    /// AuthorizationPermissionMismatch.
+    pub create_only: bool,
 }
 
 /// An ETag without surrounding quotes or a weak prefix.
@@ -35,6 +39,7 @@ impl WriteConditions {
             if_none_match: ctx.if_none_match().map(str::to_string),
             if_modified_since: ctx.if_modified_since(),
             if_unmodified_since: ctx.if_unmodified_since(),
+            create_only: !ctx.auth.may_overwrite(),
         };
         let present = [
             conditions.if_match.is_some(),
@@ -59,7 +64,8 @@ impl WriteConditions {
 
     /// Whether the request carries no condition.
     pub fn is_empty(&self) -> bool {
-        self.if_match.is_none()
+        !self.create_only
+            && self.if_match.is_none()
             && self.if_none_match.is_none()
             && self.if_modified_since.is_none()
             && self.if_unmodified_since.is_none()
@@ -78,6 +84,9 @@ impl WriteConditions {
             }
             return Ok(());
         };
+        if self.create_only {
+            return Err(StorageError::new(ErrorCode::AuthorizationPermissionMismatch));
+        }
         let etag = bare_etag(&blob.properties.etag);
         if let Some(m) = &self.if_match {
             if m.trim() != "*" && bare_etag(m) != etag {

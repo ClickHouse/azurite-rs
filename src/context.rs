@@ -35,6 +35,31 @@ pub struct RequestContext {
     pub client_request_id: Option<String>,
     /// Request timestamp.
     pub timestamp: DateTime<Utc>,
+    /// How the request was authorized; set once authentication succeeds.
+    pub auth: RequestAuth,
+}
+
+/// How a request was authorized.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RequestAuth {
+    /// No credentials (anonymous), or not yet authenticated.
+    #[default]
+    None,
+    /// The account's shared key.
+    SharedKey,
+    /// A shared access signature granting these permissions.
+    Sas { permissions: String },
+}
+
+impl RequestAuth {
+    /// Whether the request may overwrite an existing blob: always, except
+    /// under a SAS without the write (`w`) permission.
+    pub fn may_overwrite(&self) -> bool {
+        match self {
+            RequestAuth::Sas { permissions } => permissions.contains('w'),
+            _ => true,
+        }
+    }
 }
 
 impl RequestContext {
@@ -79,6 +104,7 @@ impl RequestContext {
             api_version,
             client_request_id,
             timestamp,
+            auth: RequestAuth::None,
         })
     }
 

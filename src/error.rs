@@ -309,6 +309,7 @@ impl ErrorCode {
 
             // 403 Forbidden
             ErrorCode::AuthenticationFailed
+            | ErrorCode::CannotVerifyCopySource
             | ErrorCode::AccountIsDisabled
             | ErrorCode::AuthorizationFailure
             | ErrorCode::AuthorizationPermissionMismatch

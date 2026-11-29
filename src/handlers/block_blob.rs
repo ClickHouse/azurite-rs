@@ -462,10 +462,11 @@ pub async fn stage_block_from_url(
 /// PUT /{container}/{blob} with x-ms-copy-source-url - Put blob from URL.
 pub async fn put_blob_from_url(
     ctx: &RequestContext,
+    config: &crate::config::Config,
     metadata: Arc<dyn MetadataStore>,
     extents: Arc<dyn ExtentStore>,
 ) -> StorageResult<Response<Body>> {
     // This is similar to copy_blob but synchronous
     // For simplicity, we'll delegate to copy_blob
-    super::blob::copy_blob(ctx, metadata, extents).await
+    super::blob::copy_blob(ctx, config, metadata, extents).await
 }

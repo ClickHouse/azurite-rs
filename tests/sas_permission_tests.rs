@@ -69,3 +69,64 @@ async fn sas_permissions_follow_the_per_operation_table() {
     assert_eq!(with_sas(&server, "GET", &container, "restype=container&comp=list", &l, &[], b"").await, 200);
     assert_eq!(with_sas(&server, "GET", &blob("by-write"), "", &r, &[], b"").await, 200);
 }
+
+#[tokio::test]
+async fn create_permission_alone_never_overwrites_an_existing_blob() {
+    let server = TestServer::start_strict().await;
+    let r = signed_request(&server, "PUT", &format!("/{}/createonly", server.account), &[("restype", "container")], &[], vec![]).await;
+    assert_eq!(r.status(), 201);
+    let blob = |name: &str| format!("/{}/createonly/{}", server.account, name);
+    let bb = [("x-ms-blob-type", "BlockBlob")];
+    let c = container_sas(&server, "createonly", "c");
+    let w = container_sas(&server, "createonly", "w");
+
+    // Put Blob: create is enough for a new blob, not for an existing one.
+    assert_eq!(with_sas(&server, "PUT", &blob("a"), "", &c, &bb, b"first").await, 201);
+    assert_eq!(with_sas(&server, "PUT", &blob("a"), "", &c, &bb, b"second").await, 403);
+    assert_eq!(with_sas(&server, "PUT", &blob("a"), "", &w, &bb, b"third").await, 201);
+
+    // Copy Blob: likewise for the destination (the source read is
+    // authorized by the account key here: the source URL is signed below).
+    let source_sas = container_sas(&server, "createonly", "r");
+    let source = format!("{}{}?{}", server.base_url, blob("a"), source_sas);
+    let copy = [("x-ms-copy-source", source.as_str())];
+    assert_eq!(with_sas(&server, "PUT", &blob("b"), "", &c, &copy, b"").await, 202);
+    assert_eq!(with_sas(&server, "PUT", &blob("b"), "", &c, &copy, b"").await, 403);
+    assert_eq!(with_sas(&server, "PUT", &blob("b"), "", &w, &copy, b"").await, 202);
+}
+
+#[tokio::test]
+async fn a_copy_under_a_sas_must_be_allowed_to_read_its_source() {
+    let server = TestServer::start_strict().await;
+    for (name, public) in [("private", None), ("public", Some("blob")), ("dest", None)] {
+        let mut h = vec![];
+        if let Some(level) = public {
+            h.push(("x-ms-blob-public-access", level));
+        }
+        let r = signed_request(&server, "PUT", &format!("/{}/{}", server.account, name), &[("restype", "container")], &h, vec![]).await;
+        assert_eq!(r.status(), 201);
+        if name != "dest" {
+            let r = signed_request(&server, "PUT", &format!("/{}/{}/src", server.account, name), &[], &[("x-ms-blob-type", "BlockBlob")], b"secret".to_vec()).await;
+            assert_eq!(r.status(), 201);
+        }
+    }
+    let dest_sas = container_sas(&server, "dest", "cw");
+    let dest = |n: &str| format!("/{}/dest/{}", server.account, n);
+    let src = |c: &str| format!("{}/{}/{}/src", server.base_url, server.account, c);
+
+    // A private source with no authorization of its own: refused.
+    let private = src("private");
+    assert_eq!(with_sas(&server, "PUT", &dest("one"), "", &dest_sas, &[("x-ms-copy-source", private.as_str())], b"").await, 403);
+    // The same source with a SAS granting read on it: copied.
+    let signed = format!("{}?{}", private, container_sas(&server, "private", "r"));
+    assert_eq!(with_sas(&server, "PUT", &dest("two"), "", &dest_sas, &[("x-ms-copy-source", signed.as_str())], b"").await, 202);
+    // A SAS on the source that does not grant read: refused.
+    let no_read = format!("{}?{}", private, container_sas(&server, "private", "w"));
+    assert_eq!(with_sas(&server, "PUT", &dest("three"), "", &dest_sas, &[("x-ms-copy-source", no_read.as_str())], b"").await, 403);
+    // A source in a container with public read access: copied.
+    let public = src("public");
+    assert_eq!(with_sas(&server, "PUT", &dest("four"), "", &dest_sas, &[("x-ms-copy-source", public.as_str())], b"").await, 202);
+    // Under the account key, the account's own private source is readable.
+    let r = signed_request(&server, "PUT", &dest("five"), &[], &[("x-ms-copy-source", private.as_str())], vec![]).await;
+    assert_eq!(r.status(), 202);
+}

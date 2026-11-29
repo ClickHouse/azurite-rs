@@ -8,7 +8,8 @@ use bytes::Bytes;
 use chrono::Utc;
 use std::sync::Arc;
 
-use crate::context::{format_http_date, format_iso8601, RequestContext};
+use crate::config::Config;
+use crate::context::{format_http_date, format_iso8601, RequestAuth, RequestContext};
 use crate::error::{ErrorCode, StorageError, StorageResult};
 use crate::models::{
     AccessTier, BlobModel, BlobType, CopyStatus, ExtentChunk, LeaseDuration, LeaseState,
@@ -670,6 +671,7 @@ pub async fn set_blob_tags(
 /// PUT /{container}/{blob} with x-ms-copy-source - Copy blob.
 pub async fn copy_blob(
     ctx: &RequestContext,
+    config: &Config,
     metadata: Arc<dyn MetadataStore>,
     extents: Arc<dyn ExtentStore>,
 ) -> StorageResult<Response<Body>> {
@@ -682,6 +684,14 @@ pub async fn copy_blob(
 
     // Parse source URL to extract account, container, blob
     let source_parts = parse_copy_source(copy_source)?;
+
+    // Under a SAS, reading the source needs its own authorization: a SAS in
+    // the source URL granting read, or a source container whose public access
+    // allows reads. (The account key authorizes reading the account's own
+    // blobs.)
+    if matches!(ctx.auth, RequestAuth::Sas { .. }) {
+        authorize_copy_source(copy_source, &source_parts, config, &metadata).await?;
+    }
 
     // Conditional headers apply to the destination blob. They are checked
     // again, atomically, when the destination is stored.
@@ -836,6 +846,40 @@ fn check_conditional_headers(ctx: &RequestContext, blob: &BlobModel) -> StorageR
     }
 
     Ok(())
+}
+
+/// Checks that the copy source may be read on its own authorization: a SAS
+/// carried in the source URL that grants read, or public read access on the
+/// source container. Fails with 403 CannotVerifyCopySource otherwise.
+async fn authorize_copy_source(
+    copy_source: &str,
+    parts: &CopySourceParts,
+    config: &Config,
+    metadata: &Arc<dyn MetadataStore>,
+) -> StorageResult<()> {
+    let denied = || StorageError::new(ErrorCode::CannotVerifyCopySource);
+    let query: std::collections::HashMap<String, String> = copy_source
+        .split_once('?')
+        .map(|(_, q)| url::form_urlencoded::parse(q.as_bytes()).into_owned().collect())
+        .unwrap_or_default();
+    let path = format!("/{}/{}/{}", parts.account, parts.container, parts.blob);
+    let uri: axum::http::Uri = path.parse().map_err(|_| denied())?;
+    let mut params = std::collections::HashMap::new();
+    params.insert("account".to_string(), parts.account.clone());
+    params.insert("container".to_string(), parts.container.clone());
+    params.insert("blob".to_string(), parts.blob.clone());
+    let source_ctx = RequestContext::new(axum::http::Method::GET, uri, axum::http::HeaderMap::new(), params, query)?;
+    match crate::auth::authenticate(&source_ctx, config) {
+        Ok(auth) if !auth.is_anonymous => Ok(()),
+        Ok(_) => {
+            let container = metadata.get_container(&parts.account, &parts.container).await.map_err(|_| denied())?;
+            match container.properties.public_access {
+                crate::models::PublicAccessLevel::Blob | crate::models::PublicAccessLevel::Container => Ok(()),
+                crate::models::PublicAccessLevel::None => Err(denied()),
+            }
+        }
+        Err(_) => Err(denied()),
+    }
 }
 
 /// Parsed copy source URL components.

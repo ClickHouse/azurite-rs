@@ -17,6 +17,8 @@ use super::{
 pub struct AuthResult {
     pub account: String,
     pub is_anonymous: bool,
+    /// How the request was authorized.
+    pub auth: crate::context::RequestAuth,
 }
 
 /// Authenticates a request using available authentication methods.
@@ -38,6 +40,7 @@ pub fn authenticate(ctx: &RequestContext, config: &Config) -> StorageResult<Auth
         return Ok(AuthResult {
             account: ctx.account.clone(),
             is_anonymous: false,
+            auth: crate::context::RequestAuth::SharedKey,
         });
     }
 
@@ -50,6 +53,7 @@ pub fn authenticate(ctx: &RequestContext, config: &Config) -> StorageResult<Auth
         return Ok(AuthResult {
             account: ctx.account.clone(),
             is_anonymous: false,
+            auth: crate::context::RequestAuth::Sas { permissions: account_sas.signed_permissions.clone() },
         });
     }
 
@@ -68,6 +72,7 @@ pub fn authenticate(ctx: &RequestContext, config: &Config) -> StorageResult<Auth
         return Ok(AuthResult {
             account: ctx.account.clone(),
             is_anonymous: false,
+            auth: crate::context::RequestAuth::Sas { permissions: blob_sas.signed_permissions.clone() },
         });
     }
 
@@ -85,6 +90,7 @@ pub fn authenticate(ctx: &RequestContext, config: &Config) -> StorageResult<Auth
         return Ok(AuthResult {
             account: ctx.account.clone(),
             is_anonymous: true,
+            auth: crate::context::RequestAuth::None,
         });
     }
 

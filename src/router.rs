@@ -100,7 +100,7 @@ async fn handle_request(
     let path = uri.path().to_string();
     tracing::info!("[{}] > {} {}", req_id, method, path);
 
-    let ctx = match RequestContext::new(method.clone(), uri, headers, params, query) {
+    let mut ctx = match RequestContext::new(method.clone(), uri, headers, params, query) {
         Ok(ctx) => ctx,
         Err(e) => {
             let resp = error_response_for_method(e, &method, "");
@@ -117,6 +117,7 @@ async fn handle_request(
             return resp;
         }
     };
+    ctx.auth = auth.auth.clone();
     if auth.is_anonymous && !state.config.allow_anonymous && !anonymous_read_allowed(&ctx, state).await {
         let e = StorageError::new(ErrorCode::AuthorizationFailure);
         let resp = error_response_for_method(e, &method, &ctx.request_id);
@@ -319,7 +320,7 @@ async fn route_blob_request(
         // Upload blob or copy
         ("PUT", None) => {
             if ctx.copy_source().is_some() {
-                handlers::copy_blob(ctx, state.metadata.clone(), state.extents.clone()).await
+                handlers::copy_blob(ctx, &state.config, state.metadata.clone(), state.extents.clone()).await
             } else {
                 match blob_type {
                     Some("PageBlob") => {
