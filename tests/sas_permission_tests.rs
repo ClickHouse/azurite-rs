@@ -167,3 +167,18 @@ async fn a_sas_copy_reads_a_source_whose_name_is_percent_encoded() {
     let r = signed_request(&server, "GET", &dest, &[], &[], vec![]).await;
     assert_eq!(r.bytes().await.unwrap().as_ref(), b"secret");
 }
+
+#[tokio::test]
+async fn the_recorded_copy_source_carries_no_sas() {
+    let server = TestServer::start_strict().await;
+    copy_setup(&server).await;
+    let sas = container_sas(&server, "srcc", "r");
+    let src = format!("{}/{}/srcc/src?{}", server.base_url, server.account, sas);
+    let dest = format!("/{}/dstc/recorded", server.account);
+    let r = signed_request(&server, "PUT", &dest, &[], &[("x-ms-copy-source", src.as_str())], vec![]).await;
+    assert_eq!(r.status(), 202);
+    let r = signed_request(&server, "HEAD", &dest, &[], &[], vec![]).await;
+    let recorded = r.headers().get("x-ms-copy-source").unwrap().to_str().unwrap().to_string();
+    assert_eq!(recorded, format!("{}/{}/srcc/src", server.base_url, server.account), "the SAS is stripped");
+    assert!(!recorded.contains("sig="));
+}

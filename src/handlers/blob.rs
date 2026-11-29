@@ -748,7 +748,7 @@ pub async fn copy_blob(
 
     // Set copy metadata
     dest_blob.properties.copy_id = Some(copy_id.clone());
-    dest_blob.properties.copy_source = Some(copy_source.to_string());
+    dest_blob.properties.copy_source = Some(copy_source_without_sas(copy_source));
     dest_blob.properties.copy_status = Some(CopyStatus::Success);
     dest_blob.properties.copy_progress = Some(format!(
         "{}/{}",
@@ -865,6 +865,26 @@ fn split_copy_source(copy_source: &str) -> (String, Option<String>) {
     match copy_source.split_once('?') {
         Some((path, query)) => (path.to_string(), Some(query.to_string())),
         None => (copy_source.to_string(), None),
+    }
+}
+
+/// The copy source with any SAS removed from its query, as it is recorded
+/// on the destination (`x-ms-copy-source`): a SAS is a credential.
+fn copy_source_without_sas(copy_source: &str) -> String {
+    let Some((base, query)) = copy_source.split_once('?') else {
+        return copy_source.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            !key.is_empty() && !SAS_PARAMS.contains(&key.to_ascii_lowercase().as_str())
+        })
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{}?{}", base, kept.join("&"))
     }
 }
 
