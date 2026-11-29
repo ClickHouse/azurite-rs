@@ -41,6 +41,16 @@ impl WriteConditions {
             if_unmodified_since: ctx.if_unmodified_since(),
             create_only: !ctx.auth.may_overwrite(),
         };
+        // Each conditional header may appear once: a repeated field carries a
+        // second value that would otherwise go unchecked.
+        for name in ["if-match", "if-none-match", "if-modified-since", "if-unmodified-since"] {
+            if ctx.headers.get_all(name).iter().count() > 1 {
+                return Err(StorageError::with_message(
+                    ErrorCode::InvalidHeaderValue,
+                    "A conditional header may appear only once.",
+                ));
+            }
+        }
         let present = [
             conditions.if_match.is_some(),
             conditions.if_none_match.is_some(),

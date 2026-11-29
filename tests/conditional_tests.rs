@@ -215,3 +215,17 @@ async fn write_condition_combinations_azure_refuses_are_400() {
     assert_eq!(r.status(), 201, "If-None-Match decides; the future If-Modified-Since is not evaluated");
     assert_eq!(get_body(&server, "cond8", "a").await, b"third");
 }
+
+#[tokio::test]
+async fn a_repeated_conditional_header_is_400() {
+    let server = TestServer::start().await;
+    create_container(&server, "cond9").await;
+    let created = put(&server, "cond9", "a", &[], b"first").await;
+    let etag = created.headers().get("etag").unwrap().to_str().unwrap().to_string();
+    // Two If-Match fields: the first matches, the second does not.
+    let r = put(&server, "cond9", "a", &[("If-Match", etag.as_str()), ("If-Match", "\"0xOTHER\"")], b"second").await;
+    assert_eq!(r.status(), 400);
+    let r = put(&server, "cond9", "a", &[("If-None-Match", "\"0xOTHER\""), ("If-None-Match", etag.as_str())], b"third").await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(get_body(&server, "cond9", "a").await, b"first");
+}
