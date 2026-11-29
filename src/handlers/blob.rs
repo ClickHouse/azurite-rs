@@ -693,11 +693,10 @@ pub async fn copy_blob(
         authorize_copy_source(copy_source, &source_parts, config, &metadata).await?;
     }
 
-    // Conditional headers apply to the destination blob. They are checked
-    // again, atomically, when the destination is stored.
+    // Conditional headers apply to the destination blob. They are evaluated
+    // once, atomically, when the destination is stored - after the source's
+    // references are taken.
     let conditions = WriteConditions::from_request(ctx)?;
-    let existing_dest = metadata.get_blob(&ctx.account, container, blob_name, "").await.ok();
-    conditions.check(existing_dest.as_ref())?;
 
     // Read the source and take a reference on each of its extents before
     // anything else, so a concurrent overwrite or delete of the source cannot

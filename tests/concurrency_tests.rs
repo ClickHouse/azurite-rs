@@ -129,3 +129,39 @@ async fn a_copy_whose_source_is_overwritten_after_it_is_read_publishes_readable_
     assert!(extents.before_add_ref.lock().unwrap().is_none(), "the source was overwritten during the copy");
     assert_readable(&s, &dest, &[vec![1u8; 4096], vec![2u8; 4096]], "the copy").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_takes_its_source_references_before_evaluating_the_destination_condition() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let extents = Arc::new(HookedExtents { inner: MemoryExtentStore::new(), before_add_ref: Mutex::new(None) });
+    let config = Config { host: "127.0.0.1".to_string(), blob_port: port, ..Config::default() };
+    let server = BlobServerBuilder::new().config(config).extents(extents.clone() as Arc<dyn ExtentStore>).build();
+    tokio::spawn(async move { server.run().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let s = TestServer {
+        base_url: format!("http://127.0.0.1:{}", port),
+        account: azurite_rs::DEFAULT_ACCOUNT.to_string(),
+        key: azurite_rs::DEFAULT_ACCOUNT_KEY.to_string(),
+    };
+    create_container(&s, "order").await;
+    let source = format!("/{}/order/source", s.account);
+    let dest = format!("/{}/order/dest", s.account);
+    assert_eq!(put(&s, &source, vec![1u8; 4096]).await.status(), 201);
+    assert_eq!(put(&s, &dest, vec![2u8; 4096]).await.status(), 201);
+    let before = extents.total_size().await;
+
+    // The hook records that the copy took a source reference.
+    let taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = taken.clone();
+    *extents.before_add_ref.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move { t.store(true, std::sync::atomic::Ordering::SeqCst) })
+    }));
+    let source_url = format!("{}{}", s.base_url, source);
+    let copy = signed_request(&s, "PUT", &dest, &[], &[("x-ms-copy-source", source_url.as_str()), ("If-None-Match", "*")], vec![]).await;
+    assert_eq!(copy.status(), 412);
+    assert!(taken.load(std::sync::atomic::Ordering::SeqCst), "the source references are taken before the destination condition is evaluated");
+    // The failed copy released what it took; both blobs are intact.
+    assert_eq!(extents.total_size().await, before);
+    assert_readable(&s, &source, &[vec![1u8; 4096]], "the source").await;
+    assert_readable(&s, &dest, &[vec![2u8; 4096]], "the destination").await;
+}
