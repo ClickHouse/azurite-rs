@@ -160,9 +160,15 @@ impl RequestContext {
     }
 
     /// Returns the requested range parsed as (start, end). `x-ms-range` takes
-    /// precedence over `Range` when both are present, as in Azure Storage.
+    /// precedence over `Range` when both are present, as in Azure Storage. A
+    /// range that does not parse, or whose end precedes its start, is ignored
+    /// (the request is served as if it carried none), as HTTP specifies for
+    /// an invalid byte range and as Azurite answers.
     pub fn range(&self) -> Option<(u64, Option<u64>)> {
-        self.header("x-ms-range").or_else(|| self.header("range")).and_then(parse_range_header)
+        self.header("x-ms-range")
+            .or_else(|| self.header("range"))
+            .and_then(parse_range_header)
+            .filter(|(start, end)| end.map_or(true, |end| end >= *start))
     }
 
     /// Returns the If-Match header value.

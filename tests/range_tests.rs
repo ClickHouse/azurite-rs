@@ -79,3 +79,37 @@ async fn x_ms_range_takes_precedence_over_range() {
     assert_eq!(header(&r, "content-range").as_deref(), Some("bytes 10-12/20"));
     assert_eq!(r.bytes().await.unwrap().as_ref(), b"abc");
 }
+
+#[tokio::test]
+async fn reversed_ranges_are_ignored_and_never_crash_the_server() {
+    let server = TestServer::start().await;
+    setup(&server, "range5").await;
+    let path = format!("/{}/range5/a.bin", server.account);
+    // A reversed range is ignored, whichever header carries it: the whole blob.
+    for headers in [
+        vec![("Range", "bytes=0-3"), ("x-ms-range", "bytes=5-2")],
+        vec![("x-ms-range", "bytes=5-2")],
+        vec![("Range", "bytes=5-2")],
+    ] {
+        let r = signed_request(&server, "GET", &path, &[], &headers, vec![]).await;
+        assert_eq!(r.status(), 200, "{:?}", headers);
+        assert_eq!(r.bytes().await.unwrap().as_ref(), b"0123456789abcdefghij", "{:?}", headers);
+    }
+
+    // Page writes and clears with a reversed or overflowing range are refused.
+    let page = format!("/{}/range5/p.bin", server.account);
+    let r = signed_request(&server, "PUT", &page, &[], &[("x-ms-blob-type", "PageBlob"), ("x-ms-blob-content-length", "1024")], vec![]).await;
+    assert_eq!(r.status(), 201);
+    for (action, range, body) in [
+        ("update", "bytes=512-511", vec![0u8; 512]),
+        ("update", "bytes=0-18446744073709551615", vec![0u8; 512]),
+        ("clear", "bytes=512-511", vec![]),
+        ("clear", "bytes=0-18446744073709551615", vec![]),
+    ] {
+        let r = signed_request(&server, "PUT", &page, &[("comp", "page")], &[("x-ms-page-write", action), ("x-ms-range", range)], body).await;
+        assert!(r.status().is_client_error(), "{} {}: {}", action, range, r.status());
+    }
+    // The server is still serving.
+    let r = signed_request(&server, "GET", &path, &[], &[], vec![]).await;
+    assert_eq!(r.status(), 200);
+}
