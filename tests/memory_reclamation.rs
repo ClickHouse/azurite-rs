@@ -344,6 +344,173 @@ mod direct {
             "uncommitted staged blocks must be freed"
         );
     }
+
+    /// Only blobs whose newest staged block is older than the cutoff lose
+    /// their staged blocks.
+    #[tokio::test]
+    async fn idle_staged_blocks_are_taken_per_blob() {
+        use azurite_rs::models::{BlockModel, ExtentChunk};
+        use azurite_rs::storage::MetadataStore;
+        use chrono::{Duration, Utc};
+
+        let metadata = MemoryMetadataStore::new();
+        let now = Utc::now();
+        let stage = |blob: &str, id: &str, age: Duration| {
+            let mut block = BlockModel::new(
+                "acct".into(),
+                "cont".into(),
+                blob.into(),
+                id.into(),
+                1,
+                ExtentChunk::new(format!("{}-{}", blob, id), 0, 1),
+            );
+            block.staged_time = now - age;
+            block
+        };
+        for block in [
+            stage("idle", "a", Duration::minutes(10)),
+            stage("idle", "b", Duration::minutes(9)),
+            stage("active", "a", Duration::minutes(10)),
+            stage("active", "b", Duration::zero()),
+        ] {
+            metadata.stage_block(block).await.unwrap();
+        }
+
+        let mut taken: Vec<String> = metadata
+            .take_idle_staged_blocks(now - Duration::minutes(5))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|block| block.extent_chunk.id)
+            .collect();
+        taken.sort();
+        assert_eq!(taken, ["idle-a", "idle-b"]);
+
+        let idle = metadata
+            .get_staged_blocks("acct", "cont", "idle")
+            .await
+            .unwrap();
+        assert!(idle.is_empty());
+        let active = metadata
+            .get_staged_blocks("acct", "cont", "active")
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 2);
+    }
+
+    /// Blocks of an upload that is never committed are freed after the TTL,
+    /// a later commit of them fails, and committed blobs are kept.
+    #[tokio::test]
+    async fn server_expires_uncommitted_blocks() {
+        use azurite_rs::storage::MetadataStore;
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let metadata: Arc<dyn MetadataStore> = Arc::new(MemoryMetadataStore::new());
+        let extents = Arc::new(MemoryExtentStore::new());
+        let extents_dyn: Arc<dyn ExtentStore> = extents.clone();
+
+        let config = Config {
+            host: "127.0.0.1".to_string(),
+            blob_port: port,
+            uncommitted_block_ttl: std::time::Duration::from_secs(2),
+            ..Config::default()
+        };
+        let server = BlobServerBuilder::new()
+            .config(config)
+            .metadata(metadata)
+            .extents(extents_dyn)
+            .build();
+        tokio::spawn(async move {
+            server.run().await.unwrap();
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+        let base = format!("http://127.0.0.1:{}/devstoreaccount1", port);
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .put(format!("{}/expiry?restype=container", base))
+            .header("x-ms-version", "2021-10-04")
+            .header("x-ms-date", super::date())
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+
+        let stage = |blob: &'static str, size: usize| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                let block_id = BASE64.encode(b"block-0");
+                let resp = client
+                    .put(format!(
+                        "{}/expiry/{}?comp=block&blockid={}",
+                        base, blob, block_id
+                    ))
+                    .header("x-ms-version", "2021-10-04")
+                    .header("x-ms-date", super::date())
+                    .body(vec![7u8; size])
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(resp.status().is_success(), "stage {} failed", blob);
+                block_id
+            }
+        };
+        let commit = |blob: &'static str, block_id: String| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                client
+                    .put(format!("{}/expiry/{}?comp=blocklist", base, blob))
+                    .header("x-ms-version", "2021-10-04")
+                    .header("x-ms-date", super::date())
+                    .header("Content-Type", "application/xml")
+                    .body(format!(
+                        r#"<?xml version="1.0" encoding="utf-8"?><BlockList><Latest>{}</Latest></BlockList>"#,
+                        block_id
+                    ))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+
+        let kept_id = stage("kept", 4096).await;
+        assert!(commit("kept", kept_id).await.is_success());
+        let abandoned_id = stage("abandoned", 8192).await;
+        assert_eq!(extents.total_size().await, 4096 + 8192);
+
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(15);
+        while extents.total_size().await != 4096 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "uncommitted block was not freed: {} bytes stored",
+                extents.total_size().await
+            );
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        }
+
+        assert_eq!(commit("abandoned", abandoned_id).await, 400);
+
+        let resp = client
+            .get(format!("{}/expiry/kept", base))
+            .header("x-ms-version", "2021-10-04")
+            .header("x-ms-date", super::date())
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        assert_eq!(
+            resp.bytes().await.unwrap().as_ref(),
+            vec![7u8; 4096].as_slice()
+        );
+    }
 }
 
 #[tokio::test]

@@ -286,6 +286,20 @@ pub async fn commit_block_list(
         }
     }
 
+    // The blob holds its own reference to every committed extent, so a staged
+    // block that is replaced or expired meanwhile cannot free its data.
+    for (referenced, chunk) in extent_chunks.iter().enumerate() {
+        if extents.add_ref(&chunk.id).await.is_err() {
+            for chunk in &extent_chunks[..referenced] {
+                let _ = extents.delete(&chunk.id).await;
+            }
+            return Err(StorageError::with_message(
+                ErrorCode::InvalidBlockList,
+                "A block in the list is no longer staged",
+            ));
+        }
+    }
+
     // Create or update blob
     let mut blob = existing_blob.unwrap_or_else(|| {
         BlobModel::new(
@@ -334,24 +348,21 @@ pub async fn commit_block_list(
         blob.metadata = request_metadata;
     }
 
-    // Save blob, freeing any extents previously held by an earlier version.
-    put_blob_release_extents(&metadata, &extents, blob.clone()).await?;
+    // Save blob and drop the references of the version it replaces: the new
+    // version holds its own, even for an extent both versions point to.
+    if let Some(old) = metadata.put_blob(blob.clone()).await? {
+        for chunk in &old.extent_chunks {
+            let _ = extents.delete(&chunk.id).await;
+        }
+    }
 
-    // Clear staged blocks. Free extents for any staged block that was NOT
-    // pulled into the committed blob (uncommitted stages would otherwise
-    // leak forever).
-    let committed_extent_ids: std::collections::HashSet<&str> = blob
-        .extent_chunks
-        .iter()
-        .map(|c| c.id.as_str())
-        .collect();
+    // Clear staged blocks and drop their references. Extents pulled into the
+    // committed blob keep the reference taken above.
     let dropped_blocks = metadata
         .delete_staged_blocks(&ctx.account, container, blob_name)
         .await?;
     for block in dropped_blocks {
-        if !committed_extent_ids.contains(block.extent_chunk.id.as_str()) {
-            let _ = extents.delete(&block.extent_chunk.id).await;
-        }
+        let _ = extents.delete(&block.extent_chunk.id).await;
     }
 
     let mut headers = common_headers();

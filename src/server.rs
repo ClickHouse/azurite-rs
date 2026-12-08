@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -9,7 +10,9 @@ use tracing::{info, Level};
 
 use crate::config::Config;
 use crate::router::{create_router, AppState};
-use crate::storage::{ExtentStore, MemoryExtentStore, MemoryMetadataStore, MetadataStore};
+use crate::storage::{
+    ExtentStore, GarbageCollector, MemoryExtentStore, MemoryMetadataStore, MetadataStore,
+};
 
 /// Blob storage server.
 pub struct BlobServer {
@@ -47,6 +50,15 @@ impl BlobServer {
     /// Runs the server.
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let addr: SocketAddr = self.config.blob_bind_address().parse()?;
+
+        let ttl = self.config.uncommitted_block_ttl;
+        let gc = GarbageCollector::new(
+            self.metadata.clone(),
+            self.extents.clone(),
+            (ttl / 4).clamp(Duration::from_secs(1), Duration::from_secs(60)),
+            ttl,
+        );
+        let _gc_task = AbortOnDrop(tokio::spawn(async move { gc.run().await }));
 
         let state = AppState {
             config: self.config.clone(),
@@ -88,6 +100,15 @@ impl BlobServer {
     /// Returns the base URL for the blob service.
     pub fn base_url(&self) -> String {
         format!("http://{}", self.bind_address())
+    }
+}
+
+/// Aborts the task when the server stops.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

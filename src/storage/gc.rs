@@ -1,18 +1,20 @@
-//! Garbage collection for orphaned extents.
+//! Garbage collection of uncommitted blocks.
 
-use std::collections::HashSet;
+use chrono::Utc;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use super::{ExtentStore, MetadataStore};
 
-/// Garbage collector for cleaning up orphaned extents.
+/// Drops the staged blocks of every blob with no Put Block for `ttl`, as Azure
+/// does a week after the last Put Block on a blob that is never committed.
 pub struct GarbageCollector {
     metadata: Arc<dyn MetadataStore>,
     extents: Arc<dyn ExtentStore>,
     interval: Duration,
+    ttl: Duration,
 }
 
 impl GarbageCollector {
@@ -20,11 +22,13 @@ impl GarbageCollector {
         metadata: Arc<dyn MetadataStore>,
         extents: Arc<dyn ExtentStore>,
         interval: Duration,
+        ttl: Duration,
     ) -> Self {
         Self {
             metadata,
             extents,
             interval,
+            ttl,
         }
     }
 
@@ -42,14 +46,27 @@ impl GarbageCollector {
 
     /// Performs a single garbage collection pass.
     pub async fn collect(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        debug!("Starting garbage collection");
-        // In a full implementation, this would:
-        // 1. Scan all blobs to find referenced extent IDs
-        // 2. Scan all extents
-        // 3. Delete extents not referenced by any blob
-        //
-        // For now, this is a placeholder that doesn't do anything
-        // since we don't have a way to enumerate all extents.
+        let Some(cutoff) = chrono::Duration::from_std(self.ttl)
+            .ok()
+            .and_then(|ttl| Utc::now().checked_sub_signed(ttl))
+        else {
+            return Ok(());
+        };
+        let blocks = self.metadata.take_idle_staged_blocks(cutoff).await?;
+        if blocks.is_empty() {
+            return Ok(());
+        }
+
+        let bytes: u64 = blocks.iter().map(|block| block.size).sum();
+        for block in &blocks {
+            let _ = self.extents.delete(&block.extent_chunk.id).await;
+        }
+        info!(
+            "Dropped {} uncommitted blocks ({} bytes) idle for {:?}",
+            blocks.len(),
+            bytes,
+            self.ttl
+        );
         Ok(())
     }
 }
