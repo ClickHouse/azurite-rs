@@ -1,6 +1,7 @@
 //! Metadata store for containers, blobs, and blocks.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -97,6 +98,12 @@ pub trait MetadataStore: Send + Sync {
         account: &str,
         container: &str,
         blob: &str,
+    ) -> StorageResult<Vec<BlockModel>>;
+    /// Removes and returns the staged blocks of every blob whose newest staged
+    /// block is older than `cutoff`, so the caller can free their extents.
+    async fn take_idle_staged_blocks(
+        &self,
+        cutoff: DateTime<Utc>,
     ) -> StorageResult<Vec<BlockModel>>;
 
     // Service properties
@@ -636,15 +643,18 @@ impl MetadataStore for MemoryMetadataStore {
         );
         let block_id = Self::arc_str(&block.block_id);
 
-        // Update the secondary index
+        // Returns Some(old) when re-staging the same block id replaces a
+        // previous stage; the caller then frees the old extent.
+        let previous = self.blocks.insert(key, block);
+
+        // Index the block only after it is stored: an indexed id always has
+        // a block, which `take_idle_staged_blocks` relies on.
         self.block_index
             .entry(index_key)
             .or_default()
             .insert(block_id);
 
-        // Returns Some(old) when re-staging the same block id replaces a
-        // previous stage; the caller then frees the old extent.
-        Ok(self.blocks.insert(key, block))
+        Ok(previous)
     }
 
     async fn get_staged_blocks(
@@ -740,6 +750,55 @@ impl MetadataStore for MemoryMetadataStore {
         }
 
         Ok(removed)
+    }
+
+    async fn take_idle_staged_blocks(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> StorageResult<Vec<BlockModel>> {
+        let index_keys: Vec<(Arc<str>, Arc<str>, Arc<str>)> = self
+            .block_index
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        let mut taken = Vec::new();
+        for index_key in index_keys {
+            let (account, container, blob) = index_key.clone();
+            let block_key =
+                |id: &Arc<str>| (account.clone(), container.clone(), blob.clone(), id.clone());
+
+            let Some(mut ids) = self.block_index.get_mut(&index_key) else {
+                continue;
+            };
+            let idle = ids.iter().all(|id| {
+                self.blocks
+                    .get(&block_key(id))
+                    .map_or(true, |block| block.staged_time < cutoff)
+            });
+            if !idle {
+                continue;
+            }
+            // A block staged after the check is newer than `cutoff` and stays.
+            ids.retain(|id| {
+                let key = block_key(id);
+                match self
+                    .blocks
+                    .remove_if(&key, |_, block| block.staged_time < cutoff)
+                {
+                    Some((_, block)) => {
+                        taken.push(block);
+                        false
+                    }
+                    None => self.blocks.contains_key(&key),
+                }
+            });
+            drop(ids);
+            self.block_index
+                .remove_if(&index_key, |_, ids| ids.is_empty());
+        }
+
+        Ok(taken)
     }
 
     async fn get_service_properties(&self, account: &str) -> StorageResult<ServiceProperties> {
