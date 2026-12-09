@@ -17,6 +17,7 @@ use crate::config::Config;
 use crate::context::RequestContext;
 use crate::error::{ErrorCode, StorageError, StorageResult};
 use crate::handlers;
+use crate::models::PublicAccessLevel;
 use crate::storage::{ExtentStore, MetadataStore};
 
 /// Converts an error response for HEAD requests by removing the body.
@@ -62,6 +63,26 @@ pub fn create_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Whether an unauthenticated request may proceed: only reads of a container
+/// whose public access level allows them (`blob`: blob reads; `container`:
+/// blob reads and listing).
+async fn anonymous_read_allowed(ctx: &RequestContext, state: &AppState) -> bool {
+    if ctx.method != Method::GET && ctx.method != Method::HEAD {
+        return false;
+    }
+    let Some(container) = ctx.container.as_ref() else {
+        return false;
+    };
+    let Ok(model) = state.metadata.get_container(&ctx.account, container).await else {
+        return false;
+    };
+    match model.properties.public_access {
+        PublicAccessLevel::Container => ctx.is_blob_request() || ctx.comp() == Some("list") || ctx.comp().is_none(),
+        PublicAccessLevel::Blob => ctx.is_blob_request() && ctx.comp().is_none(),
+        PublicAccessLevel::None => false,
+    }
+}
+
 /// Handles a request, logging method, path, status, and duration to stderr.
 async fn handle_request(
     state: &AppState,
@@ -79,7 +100,7 @@ async fn handle_request(
     let path = uri.path().to_string();
     tracing::info!("[{}] > {} {}", req_id, method, path);
 
-    let ctx = match RequestContext::new(method.clone(), uri, headers, params, query) {
+    let mut ctx = match RequestContext::new(method.clone(), uri, headers, params, query) {
         Ok(ctx) => ctx,
         Err(e) => {
             let resp = error_response_for_method(e, &method, "");
@@ -88,7 +109,17 @@ async fn handle_request(
         }
     };
 
-    if let Err(e) = authenticate(&ctx, &state.config) {
+    let auth = match authenticate(&ctx, &state.config) {
+        Ok(auth) => auth,
+        Err(e) => {
+            let resp = error_response_for_method(e, &method, &ctx.request_id);
+            log_request(req_id, &method, &path, resp.status().as_u16(), t0);
+            return resp;
+        }
+    };
+    ctx.auth = auth.auth.clone();
+    if auth.is_anonymous && !state.config.allow_anonymous && !anonymous_read_allowed(&ctx, state).await {
+        let e = StorageError::new(ErrorCode::AuthorizationFailure);
         let resp = error_response_for_method(e, &method, &ctx.request_id);
         log_request(req_id, &method, &path, resp.status().as_u16(), t0);
         return resp;
@@ -289,7 +320,7 @@ async fn route_blob_request(
         // Upload blob or copy
         ("PUT", None) => {
             if ctx.copy_source().is_some() {
-                handlers::copy_blob(ctx, state.metadata.clone(), state.extents.clone()).await
+                handlers::copy_blob(ctx, &state.config, state.metadata.clone(), state.extents.clone()).await
             } else {
                 match blob_type {
                     Some("PageBlob") => {

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::error::{ErrorCode, StorageError, StorageResult};
 use crate::models::{BlobModel, BlockModel, ContainerModel, ServiceProperties};
+use super::WriteConditions;
 
 /// Trait for metadata storage operations.
 #[async_trait]
@@ -32,6 +33,14 @@ pub trait MetadataStore: Send + Sync {
     /// at the same key. Callers use the returned old blob to free orphaned
     /// extents that the new blob no longer references.
     async fn put_blob(&self, blob: BlobModel) -> StorageResult<Option<BlobModel>>;
+    /// Like `put_blob`, but first checks `conditions` against the blob it
+    /// would replace, atomically with the insert: no other write to the same
+    /// blob can land between the check and the insert.
+    async fn put_blob_if(
+        &self,
+        blob: BlobModel,
+        conditions: &WriteConditions,
+    ) -> StorageResult<Option<BlobModel>>;
     async fn get_blob(
         &self,
         account: &str,
@@ -413,21 +422,46 @@ impl MetadataStore for MemoryMetadataStore {
     }
 
     async fn put_blob(&self, blob: BlobModel) -> StorageResult<Option<BlobModel>> {
+        self.put_blob_if(blob, &WriteConditions::default()).await
+    }
+
+    async fn put_blob_if(
+        &self,
+        blob: BlobModel,
+        conditions: &WriteConditions,
+    ) -> StorageResult<Option<BlobModel>> {
         let key = Self::blob_key(&blob.account, &blob.container, &blob.name, &blob.snapshot);
         let index_key = (Self::arc_str(&blob.account), Self::arc_str(&blob.container));
         let blob_name = Self::arc_str(&blob.name);
+        let is_base = blob.snapshot.is_empty();
 
-        // Update the secondary index. Only base blobs (snapshot == "") are
-        // tracked in the per-container blob_index used by list_blobs.
-        if blob.snapshot.is_empty() {
+        // The entry holds the shard's write lock: the conditions are checked
+        // against the current blob and the new one inserted with no other
+        // write to this key in between. Returns Some(old) when this insert
+        // replaced an existing blob.
+        let old = match self.blobs.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                conditions.check(Some(entry.get()))?;
+                Some(entry.insert(blob))
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                conditions.check(None)?;
+                entry.insert(blob);
+                None
+            }
+        };
+
+        // Update the secondary index once the blob map's lock is released.
+        // Only base blobs (snapshot == "") are tracked in the per-container
+        // blob_index used by list_blobs.
+        if is_base {
             self.blob_index
                 .entry(index_key)
                 .or_default()
                 .insert(blob_name);
         }
 
-        // Returns Some(old) when this insert replaced an existing blob.
-        Ok(self.blobs.insert(key, blob))
+        Ok(old)
     }
 
     async fn get_blob(

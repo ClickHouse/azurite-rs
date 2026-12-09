@@ -184,6 +184,7 @@ mod direct {
         let config = Config {
             host: "127.0.0.1".to_string(),
             blob_port: port,
+            allow_anonymous: true,
             ..Config::default()
         };
 
@@ -268,6 +269,7 @@ mod direct {
         let config = Config {
             host: "127.0.0.1".to_string(),
             blob_port: port,
+            allow_anonymous: true,
             ..Config::default()
         };
         let server = BlobServerBuilder::new()
@@ -416,6 +418,7 @@ mod direct {
         let config = Config {
             host: "127.0.0.1".to_string(),
             blob_port: port,
+            allow_anonymous: true,
             uncommitted_block_ttl: std::time::Duration::from_secs(2),
             ..Config::default()
         };

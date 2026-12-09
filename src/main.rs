@@ -8,6 +8,17 @@ use tracing_subscriber::FmtSubscriber;
 
 use azurite_rs::{Args, BlobServer, Config};
 
+// jemalloc, with a background thread purging dirty pages after one second,
+// returns freed memory to the OS, so the server's resident memory falls back
+// after blobs and containers are deleted. The system allocator keeps most of
+// it under concurrent load (per-thread arenas, fragmentation).
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: &[u8] = b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0\0";
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Parse command-line arguments

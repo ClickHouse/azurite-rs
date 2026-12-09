@@ -155,8 +155,9 @@ pub async fn upload_pages(
         .ok_or_else(|| StorageError::new(ErrorCode::MissingRequiredHeader))?;
     let end = end.ok_or_else(|| StorageError::new(ErrorCode::InvalidRange))?;
 
-    // Validate alignment
-    if start % PAGE_SIZE != 0 || (end + 1) % PAGE_SIZE != 0 {
+    // Validate alignment (an end at u64::MAX cannot end a page)
+    let end_exclusive = end.checked_add(1).ok_or_else(|| StorageError::new(ErrorCode::InvalidPageRange))?;
+    if start % PAGE_SIZE != 0 || end_exclusive % PAGE_SIZE != 0 {
         return Err(StorageError::with_message(
             ErrorCode::InvalidPageRange,
             "Page ranges must be aligned to 512 bytes",
@@ -259,8 +260,9 @@ pub async fn clear_pages(
         .ok_or_else(|| StorageError::new(ErrorCode::MissingRequiredHeader))?;
     let end = end.ok_or_else(|| StorageError::new(ErrorCode::InvalidRange))?;
 
-    // Validate alignment
-    if start % PAGE_SIZE != 0 || (end + 1) % PAGE_SIZE != 0 {
+    // Validate alignment (an end at u64::MAX cannot end a page)
+    let end_exclusive = end.checked_add(1).ok_or_else(|| StorageError::new(ErrorCode::InvalidPageRange))?;
+    if start % PAGE_SIZE != 0 || end_exclusive % PAGE_SIZE != 0 {
         return Err(StorageError::with_message(
             ErrorCode::InvalidPageRange,
             "Page ranges must be aligned to 512 bytes",

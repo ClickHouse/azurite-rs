@@ -43,7 +43,7 @@ pub async fn list_containers(
         marker,
         maxresults,
         next_marker.as_deref(),
-        &ctx.account,
+        &ctx.service_endpoint(),
     );
 
     let mut headers = common_headers();

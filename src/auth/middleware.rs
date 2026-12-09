@@ -17,6 +17,8 @@ use super::{
 pub struct AuthResult {
     pub account: String,
     pub is_anonymous: bool,
+    /// How the request was authorized.
+    pub auth: crate::context::RequestAuth,
 }
 
 /// Authenticates a request using available authentication methods.
@@ -38,6 +40,7 @@ pub fn authenticate(ctx: &RequestContext, config: &Config) -> StorageResult<Auth
         return Ok(AuthResult {
             account: ctx.account.clone(),
             is_anonymous: false,
+            auth: crate::context::RequestAuth::SharedKey,
         });
     }
 
@@ -50,6 +53,7 @@ pub fn authenticate(ctx: &RequestContext, config: &Config) -> StorageResult<Auth
         return Ok(AuthResult {
             account: ctx.account.clone(),
             is_anonymous: false,
+            auth: crate::context::RequestAuth::Sas { permissions: account_sas.signed_permissions.clone() },
         });
     }
 
@@ -68,7 +72,14 @@ pub fn authenticate(ctx: &RequestContext, config: &Config) -> StorageResult<Auth
         return Ok(AuthResult {
             account: ctx.account.clone(),
             is_anonymous: false,
+            auth: crate::context::RequestAuth::Sas { permissions: blob_sas.signed_permissions.clone() },
         });
+    }
+
+    // A SAS that lacks a required field (e.g. `se` or `sig`) is not a valid
+    // SAS; it is rejected rather than treated as an anonymous request.
+    if ["sig", "sv", "se", "sp", "sr", "ss"].iter().any(|k| ctx.query_params.contains_key(*k)) {
+        return Err(StorageError::new(ErrorCode::AuthorizationFailure));
     }
 
     tracing::debug!("AUTH: No SAS token found in query params, checking anonymous access");
@@ -79,6 +90,7 @@ pub fn authenticate(ctx: &RequestContext, config: &Config) -> StorageResult<Auth
         return Ok(AuthResult {
             account: ctx.account.clone(),
             is_anonymous: true,
+            auth: crate::context::RequestAuth::None,
         });
     }
 
