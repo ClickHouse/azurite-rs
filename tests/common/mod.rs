@@ -131,6 +131,17 @@ pub fn create_auth_header(
     format!("SharedKey {}:{}", account, signature)
 }
 
+/// The HTTP client of signed requests, one per test process: building a
+/// client loads the system's root certificates, which takes longer than a
+/// request to the test server. It keeps no idle connections, because each
+/// test has its own runtime and a connection ends with the runtime that
+/// opened it.
+#[allow(dead_code)]
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::Client::builder().pool_max_idle_per_host(0).build().unwrap())
+}
+
 /// Sends a request signed with the account's SharedKey. `path` is the URL path
 /// (`/{account}/{container}[/{blob}]`), `query` the query pairs (values are
 /// percent-encoded on the wire), `headers` any extra request headers.
@@ -218,7 +229,7 @@ pub async fn signed_request_with_key(
     } else {
         format!("{}{}?{}", server.base_url, path, qs)
     };
-    let mut req = reqwest::Client::new()
+    let mut req = http_client()
         .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url)
         .header("x-ms-date", date)
         .header("x-ms-version", "2021-10-04")
