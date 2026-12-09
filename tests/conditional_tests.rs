@@ -1,6 +1,7 @@
 //! Conditional write tests: If-Match / If-None-Match on Put Blob, Put Block
-//! List and Copy Blob. Azure Storage answers every unmet write condition,
-//! `If-None-Match: *` on an existing blob included, with 412 ConditionNotMet.
+//! List and Copy Blob. Azure Storage answers `If-None-Match: *` on an
+//! existing blob with 409 BlobAlreadyExists, and every other unmet write
+//! condition with 412 ConditionNotMet.
 
 mod common;
 
@@ -28,14 +29,14 @@ fn error_code(r: &reqwest::Response) -> String {
 }
 
 #[tokio::test]
-async fn put_blob_if_none_match_star_on_an_existing_blob_is_412() {
+async fn put_blob_if_none_match_star_on_an_existing_blob_is_409() {
     let server = TestServer::start().await;
     create_container(&server, "cond1").await;
     assert_eq!(put(&server, "cond1", "a", &[("If-None-Match", "*")], b"first").await.status(), 201);
 
     let r = put(&server, "cond1", "a", &[("If-None-Match", "*")], b"second").await;
-    assert_eq!(r.status(), 412);
-    assert_eq!(error_code(&r), "ConditionNotMet");
+    assert_eq!(r.status(), 409);
+    assert_eq!(error_code(&r), "BlobAlreadyExists");
     assert_eq!(get_body(&server, "cond1", "a").await, b"first");
 }
 
@@ -66,10 +67,11 @@ async fn put_blob_if_match_checks_the_current_etag() {
     let etag = current.headers().get("etag").unwrap().to_str().unwrap().to_string();
     let r = put(&server, "cond2", "a", &[("If-None-Match", etag.as_str())], b"fifth").await;
     assert_eq!(r.status(), 412);
+    assert_eq!(error_code(&r), "ConditionNotMet");
 }
 
 #[tokio::test]
-async fn put_block_list_if_none_match_star_on_an_existing_blob_is_412_and_keeps_the_blocks_staged() {
+async fn put_block_list_if_none_match_star_on_an_existing_blob_is_409_and_keeps_the_blocks_staged() {
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
     let server = TestServer::start().await;
     create_container(&server, "cond3").await;
@@ -82,8 +84,8 @@ async fn put_block_list_if_none_match_star_on_an_existing_blob_is_412_and_keeps_
     let list = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList><Latest>{}</Latest></BlockList>", id);
 
     let r = signed_request(&server, "PUT", &path, &[("comp", "blocklist")], &[("If-None-Match", "*")], list.clone().into_bytes()).await;
-    assert_eq!(r.status(), 412);
-    assert_eq!(error_code(&r), "ConditionNotMet");
+    assert_eq!(r.status(), 409);
+    assert_eq!(error_code(&r), "BlobAlreadyExists");
     assert_eq!(get_body(&server, "cond3", "a").await, b"existing");
 
     // The block is still staged: an unconditional commit succeeds.
@@ -112,7 +114,7 @@ async fn concurrent_put_if_absent_creates_the_blob_exactly_once() {
         let (status, body) = t.await.unwrap();
         match status {
             201 => created.push(body),
-            412 => conflicts += 1,
+            409 => conflicts += 1,
             s => panic!("unexpected status {}", s),
         }
     }
@@ -129,15 +131,15 @@ async fn copy(server: &TestServer, container: &str, source: &str, dest: &str, he
 }
 
 #[tokio::test]
-async fn copy_blob_if_none_match_star_on_an_existing_destination_is_412() {
+async fn copy_blob_if_none_match_star_on_an_existing_destination_is_409() {
     let server = TestServer::start().await;
     create_container(&server, "cond5").await;
     assert_eq!(put(&server, "cond5", "src", &[], b"source").await.status(), 201);
     assert_eq!(put(&server, "cond5", "dst", &[], b"destination").await.status(), 201);
 
     let r = copy(&server, "cond5", "src", "dst", &[("If-None-Match", "*")]).await;
-    assert_eq!(r.status(), 412);
-    assert_eq!(error_code(&r), "ConditionNotMet");
+    assert_eq!(r.status(), 409);
+    assert_eq!(error_code(&r), "BlobAlreadyExists");
     assert_eq!(get_body(&server, "cond5", "dst").await, b"destination");
 
     let r = copy(&server, "cond5", "src", "new", &[("If-None-Match", "*")]).await;
@@ -167,7 +169,7 @@ async fn concurrent_copy_if_absent_creates_the_destination_exactly_once() {
         statuses.push(t.await.unwrap());
     }
     assert_eq!(statuses.iter().filter(|s| **s == 202).count(), 1, "{:?}", statuses);
-    assert_eq!(statuses.iter().filter(|s| **s == 412).count(), 31, "{:?}", statuses);
+    assert_eq!(statuses.iter().filter(|s| **s == 409).count(), 31, "{:?}", statuses);
 }
 
 #[tokio::test]

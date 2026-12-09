@@ -158,7 +158,7 @@ async fn a_copy_takes_its_source_references_before_evaluating_the_destination_co
     }));
     let source_url = format!("{}{}", s.base_url, source);
     let copy = signed_request(&s, "PUT", &dest, &[], &[("x-ms-copy-source", source_url.as_str()), ("If-None-Match", "*")], vec![]).await;
-    assert_eq!(copy.status(), 412);
+    assert_eq!(copy.status(), 409);
     assert!(taken.load(std::sync::atomic::Ordering::SeqCst), "the source references are taken before the destination condition is evaluated");
     // The failed copy released what it took; both blobs are intact.
     assert_eq!(extents.total_size().await, before);

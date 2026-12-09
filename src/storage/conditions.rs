@@ -82,10 +82,10 @@ impl WriteConditions {
     }
 
     /// Checks the conditions against the blob currently stored at the
-    /// destination (`None` when there is none). Every unmet condition fails
-    /// with 412 ConditionNotMet, `If-None-Match: *` on an existing blob
-    /// included, as Azure Storage answers writes. In the two permitted pairs
-    /// only the ETag header is evaluated.
+    /// destination (`None` when there is none). `If-None-Match: *` on an
+    /// existing blob fails with 409 BlobAlreadyExists; every other unmet
+    /// condition fails with 412 ConditionNotMet, as Azure Storage answers
+    /// writes. In the two permitted pairs only the ETag header is evaluated.
     pub fn check(&self, existing: Option<&BlobModel>) -> StorageResult<()> {
         let not_met = || Err(StorageError::new(ErrorCode::ConditionNotMet));
         let Some(blob) = existing else {
@@ -108,7 +108,12 @@ impl WriteConditions {
             }
         }
         if let Some(m) = &self.if_none_match {
-            if m.trim() == "*" || bare_etag(m) == etag {
+            // "Create only if absent" has its own answer: the service
+            // reports that the blob exists, not that a condition failed.
+            if m.trim() == "*" {
+                return Err(StorageError::new(ErrorCode::BlobAlreadyExists));
+            }
+            if bare_etag(m) == etag {
                 return not_met();
             }
         } else if let Some(since) = self.if_modified_since {
