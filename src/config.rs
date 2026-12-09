@@ -2,6 +2,7 @@
 
 use clap::Parser;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Default account name for development storage.
 pub const DEFAULT_ACCOUNT: &str = "devstoreaccount1";
@@ -15,6 +16,9 @@ pub const DEFAULT_BLOB_PORT: u16 = 10000;
 
 /// Default API version.
 pub const DEFAULT_API_VERSION: &str = "2021-10-04";
+
+/// Azure drops the uncommitted blocks of a blob a week after its last Put Block.
+pub const DEFAULT_UNCOMMITTED_BLOCK_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Command-line arguments for the server.
 #[derive(Parser, Debug, Clone)]
@@ -78,6 +82,10 @@ pub struct Args {
     /// Enable PWD-based certificates.
     #[arg(long)]
     pub pwd: Option<String>,
+
+    /// Seconds after the last Put Block on a blob before its uncommitted blocks are dropped.
+    #[arg(long, default_value_t = DEFAULT_UNCOMMITTED_BLOCK_TTL_SECS)]
+    pub uncommitted_block_ttl: u64,
 }
 
 impl Default for Args {
@@ -97,6 +105,7 @@ impl Default for Args {
             cert: None,
             key: None,
             pwd: None,
+            uncommitted_block_ttl: DEFAULT_UNCOMMITTED_BLOCK_TTL_SECS,
         }
     }
 }
@@ -120,6 +129,8 @@ pub struct Config {
     pub in_memory: bool,
     /// Enable debug logging.
     pub debug: bool,
+    /// Time after the last Put Block on a blob before its uncommitted blocks are dropped.
+    pub uncommitted_block_ttl: Duration,
     /// Default account credentials.
     pub accounts: Vec<AccountConfig>,
 }
@@ -142,6 +153,7 @@ impl Default for Config {
             allow_anonymous: false,
             in_memory: true,
             debug: false,
+            uncommitted_block_ttl: Duration::from_secs(DEFAULT_UNCOMMITTED_BLOCK_TTL_SECS),
             accounts: vec![AccountConfig {
                 name: DEFAULT_ACCOUNT.to_string(),
                 key: DEFAULT_ACCOUNT_KEY.to_string(),
@@ -162,6 +174,7 @@ impl From<Args> for Config {
             allow_anonymous: args.allow_anonymous,
             in_memory,
             debug: args.debug,
+            uncommitted_block_ttl: Duration::from_secs(args.uncommitted_block_ttl),
             accounts: vec![AccountConfig {
                 name: DEFAULT_ACCOUNT.to_string(),
                 key: DEFAULT_ACCOUNT_KEY.to_string(),

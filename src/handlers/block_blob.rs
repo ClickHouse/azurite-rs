@@ -262,9 +262,12 @@ pub async fn commit_block_list(
     let block_list = BlockListRequest::parse(xml)?;
 
     // Select the staged blocks and take a reference on each of their
-    // extents, so a concurrent Put Block that replaces (and releases) one of
-    // them cannot free data this commit publishes. If a block is replaced
-    // between the lookup and the reference, look the blocks up again.
+    // extents: the blob holds its own reference to every committed extent,
+    // so a staged block that is replaced (by a concurrent Put Block) or
+    // expired meanwhile cannot free data this commit publishes. If an extent
+    // is already gone between the lookup and the reference, look the blocks
+    // up again: a replaced block is then committed with its new data, and an
+    // expired one is no longer staged, which fails with InvalidBlockList.
     let mut attempts = 0;
     let (extent_chunks, total_size) = loop {
         attempts += 1;
@@ -282,7 +285,6 @@ pub async fn commit_block_list(
             ));
         }
     };
-
 
     // Create or update blob
     let mut blob = existing_blob.unwrap_or_else(|| {
@@ -332,13 +334,14 @@ pub async fn commit_block_list(
         blob.metadata = request_metadata;
     }
 
-    // Save the blob with the references taken above, releasing those of the
-    // blob it replaces. If the conditions no longer hold, the references are
-    // released and the blocks stay staged.
+    // Save the blob with the references taken above and drop those of the
+    // version it replaces: the new version holds its own, even for an extent
+    // both versions point to. If the conditions no longer hold, the
+    // references taken above are released and the blocks stay staged.
     publish_blob_with_own_refs(&metadata, &extents, blob.clone(), &conditions).await?;
 
-    // Clear the staged blocks and release their references; the committed
-    // blob holds its own.
+    // Clear the staged blocks and drop their references. Extents pulled into
+    // the committed blob keep the reference taken above.
     let dropped_blocks = metadata
         .delete_staged_blocks(&ctx.account, container, blob_name)
         .await?;
